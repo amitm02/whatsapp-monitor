@@ -7,7 +7,19 @@ auth/
 .env
 .env.local
 
-# WhatsApp monitor sensitive data (normally in ~/.whatsapp-monitor/, but ignore if local)
+# WhatsApp monitor runtime state (normally in ~/.whatsapp-monitor/, but ignore if local)
+# Nothing in this block should ever be committed — it's either sensitive
+# (creds, message bodies) or per-host runtime state.
 config.json
 **/creds.json
 **/app-state-*.json
+**/pre-key-*.json
+**/sender-key-*.json
+**/session-*.json
+**/sync-hash-*.json
+behavior.md
+notifications.jsonl
+error-alerts.jsonl
+run.lock
+runtime-state.json
+error-alert-state.json
