@@ -66,6 +66,8 @@ interface StatusReport {
     allowAll: boolean
     groups: number
     contacts: number
+    muted: number
+    respectPhoneMute: boolean
     empty: boolean
   }
   notify:
@@ -196,7 +198,14 @@ async function buildStatus(): Promise<StatusReport> {
     configPath,
     configError,
     auth: { authDir, linked },
-    allowlist: { allowAll, groups, contacts, empty },
+    allowlist: {
+      allowAll,
+      groups,
+      contacts,
+      muted: config?.mutedChats.length ?? 0,
+      respectPhoneMute: config?.respectPhoneMute === true,
+      empty,
+    },
     notify: notifySection,
     log,
     runProcesses,
@@ -369,6 +378,7 @@ function printHuman(r: StatusReport): void {
     console.log(`  Groups:   ${r.allowlist.groups}`)
     console.log(`  Contacts: ${r.allowlist.contacts}`)
   }
+  console.log(`  Muted:    ${r.allowlist.muted} chat(s)${r.allowlist.respectPhoneMute ? ' + chats muted on the phone' : ''}`)
   if (r.allowlist.empty) console.log('  ✗ empty — `run` will refuse to start')
 
   console.log('')

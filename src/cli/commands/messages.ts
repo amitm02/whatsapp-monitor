@@ -124,7 +124,11 @@ export const messagesCommand = new Command('messages')
         const chatAddr = msg.chatIdAlt ? `${msg.chatId} / ${msg.chatIdAlt}` : msg.chatId
         const chatLabel = msg.chatName ? `"${msg.chatName}" (${chatAddr})` : chatAddr
         const senderAddr = msg.senderAlt ? `${msg.sender} / ${msg.senderAlt}` : msg.sender
-        const senderLabel = (msg.senderName ? `${msg.senderName} (${senderAddr})` : senderAddr) + (msg.fromMe ? ' [me]' : '')
+        const flags = [msg.fromMe ? 'me' : '', msg.isMentioned ? 'mentions me' : '', msg.isReplyToMe ? 'reply to me' : '']
+          .filter(Boolean)
+          .map((f) => ` [${f}]`)
+          .join('')
+        const senderLabel = (msg.senderName ? `${msg.senderName} (${senderAddr})` : senderAddr) + flags
         const timeLabel = formatTimestamp(msg.timestamp)
         const upsertLabel = msg.upsertType === 'append' ? ' [queued]' : ''
 

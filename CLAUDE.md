@@ -49,6 +49,7 @@ whatsapp-monitor groups              # List groups with IDs
 whatsapp-monitor groups --json
 whatsapp-monitor config list|add <id>|remove <id>
 whatsapp-monitor config allow-all on|off   # Monitor every group and DM (explicit lists ignored while on)
+whatsapp-monitor config mute|unmute <id>   # Never forward a chat, even under allow-all
 whatsapp-monitor reset [-y]          # Reset auth (requires re-linking)
 # Debugging / inspection:
 whatsapp-monitor messages [-f|-a|--json|--queued-only|--idle N|--timeout N]
@@ -64,7 +65,7 @@ npm run dev      # Watch mode
 
 ## Configuration
 
-Config stored at `~/.whatsapp-monitor/config.json`. Top-level: `allowedGroups`, `allowedContacts`, `allowAll` (default false), `authDir`. Three mutually-exclusive notify modes (`kind: "openclaw-agent"`, `kind: "webhook"`, or `command`):
+Config stored at `~/.whatsapp-monitor/config.json`. Top-level: `allowedGroups`, `allowedContacts`, `allowAll` (default false), `mutedChats` (dropped even under allowAll; either JID form), `respectPhoneMute` (also drop chats muted in WhatsApp; mute state synced from the phone via history sync + `chats.update`), `authDir`. Three mutually-exclusive notify modes (`kind: "openclaw-agent"`, `kind: "webhook"`, or `command`):
 
 ```json
 // Structured mode (preferred for OpenClaw)
@@ -111,7 +112,7 @@ Config stored at `~/.whatsapp-monitor/config.json`. Top-level: `allowedGroups`, 
 }
 ```
 
-Setting both `command` and `kind` is a config error. `includeRaw` (default false) controls whether the Baileys proto rides along in `rawMessage`; `skipOwnMessages` (default false) drops `fromMe` messages before batching. See `skills/whatsapp-monitor/SKILL.md` for the full onboarding and field reference.
+Setting both `command` and `kind` is a config error. `includeRaw` (default false) controls whether the Baileys proto rides along in `rawMessage`; `skipOwnMessages` (default false) drops `fromMe` messages before batching. Volume controls (all off by default): `groupQuietPeriodSec`, `minIntervalSec` / `groupMinIntervalSec` (floor between flushes of the same chat), `skipBatchWhen: { onlyOwnMessages, noText }` (batch never dispatched or logged, one `skipped batch` log line), `maxBodyBytes` (dispatched body shrunk to fit: secondary fields → text caps 1500…50 chars → drop oldest; log keeps the full payload; payload gets `truncated`/`droppedMessageCount`, messages `textTruncated`), `retries` + `retryBackoffSec` (webhook only; network error/timeout/429/5xx; same `deliveryId` on every attempt). See `skills/whatsapp-monitor/SKILL.md` for the full onboarding and field reference.
 
 ### Error alerts (operator notifications on service issues)
 
@@ -145,7 +146,8 @@ Error alerts cannot detect the service crashing (no process to send from). For c
 - **Structured mode (`kind: "openclaw-agent"`)**: dispatcher calls `spawn('openclaw', ['agent', '--agent', ..., '--session-id', resolvedTemplate, '--message', brief+'\n\n---\n\n'+json])`. No shell, no quoting. `behaviorFile` read once per dispatch.
 - **Webhook mode (`kind: "webhook"`)**: `fetch(url, { method: 'POST', headers, body: json })` with `Content-Type: application/json` added unless set. `${VAR}` in `url`/header values is expanded from `process.env` at dispatch time; an unset variable fails the dispatch. 2xx → `exitCode 0`, otherwise `exitCode 1` (+ `httpStatus`), so the `dispatchFailures` error alert applies unchanged. `timeoutSec` aborts the request.
 - **Command mode (`command: "..."`)**: invoked via `sh -c` for every batched notification. JSON payload written to child **stdin**. Convenience env vars: `WAM_CHAT_ID`, `WAM_CHAT_NAME`, `WAM_IS_GROUP`, `WAM_MESSAGE_COUNT`, `WAM_FIRST_TS`, `WAM_LAST_TS`.
-- Each payload is always appended to `logFile` regardless of command outcome (durable record).
+- Every payload carries a `deliveryId` (UUID, generated at flush) so consumers can dedupe retries; per-message `isMentioned` / `isReplyToMe` are derived from `contextInfo.mentionedJid` / `contextInfo.participant` against the account's own phone JID and LID.
+- Each payload is always appended to `logFile` regardless of command outcome (durable record). The log gets the full payload even when the dispatched body was shrunk.
 - `timeoutSec` bounds each child: SIGTERM at timeout, SIGKILL 2s later.
 - Non-zero exits are logged but don't crash the service. Invocations are serialized per chat.
 - On shutdown (SIGINT/SIGTERM): in-flight children are SIGTERM'd, 5s drain window, then SIGKILL.
@@ -160,7 +162,7 @@ Any agent consuming batches must be told the payload contract, above all that `f
 
 ## Throttling
 
-Per-chat quiet-period flush: buffer inbound messages; flush one batched payload after `quietPeriodSec` of no new messages in that chat. Default 30s. `0` disables batching (one payload per message).
+Per-chat quiet-period flush: buffer inbound messages; flush one batched payload after `quietPeriodSec` (`groupQuietPeriodSec` for groups) of no new messages in that chat. Default 30s. `0` disables batching (one payload per message). `minIntervalSec` / `groupMinIntervalSec` add a floor between two flushes of the same chat: the timer becomes `max(quiet, timeUntilFloor)`, so bursts in one group coalesce into one wake-up instead of one every 40s. The `maxBufferedPerChat` cap still forces a flush.
 
 ## Service lifecycle
 

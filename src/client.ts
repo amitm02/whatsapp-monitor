@@ -10,6 +10,7 @@ import makeWASocket, {
   type GroupMetadata as BaileysGroupMetadata,
   type AuthenticationCreds,
 } from '@whiskeysockets/baileys'
+import type Long from 'long'
 import pino from 'pino'
 import { mkdir, open, rename, rm, chmod } from 'fs/promises'
 import { readFileSync, copyFileSync, existsSync } from 'fs'
@@ -41,7 +42,7 @@ import type {
   ReadyCallback,
   ActivityCallback,
 } from './types.js'
-import { isAllowed } from './config.js'
+import { isAllowed, isMuted } from './config.js'
 import { createDedupeCache, type DedupeCache } from './dedupe.js'
 
 export interface ClientOptions {
@@ -132,6 +133,11 @@ function normalizeJid(jid: string): string {
   } catch {
     return jid
   }
+}
+
+/** The account-identifying part of a JID: strips device suffix, agent suffix and server. */
+function userPart(jid: string): string {
+  return jid.split('@')[0].split(':')[0].split('_')[0]
 }
 
 /** A user/chat address plus, when WhatsApp exposed one, its alternate form (LID <-> phone number). */
@@ -230,6 +236,9 @@ export class WhatsAppMonitor {
   // v7 also consults this via `cachedGroupMetadata` to avoid redundant
   // round-trips. Entries expire so renamed groups are picked up eventually.
   private groupMetaCache: Map<string, { at: number; value: BaileysGroupMetadata }> = new Map()
+  // Mute state as WhatsApp reports it (history sync + chats.update). Value is
+  // the mute end (ms or s epoch, or negative for "always"); null = unmuted.
+  private chatMuteEnd: Map<string, number | null> = new Map()
   private verbose: boolean = false
   private skipAllowlist: boolean = false
   private syncResolvers: Array<() => void> = []
@@ -297,6 +306,41 @@ export class WhatsAppMonitor {
   private shouldFilter(chatId: string): boolean {
     if (this.skipAllowlist) return false
     return !isAllowed(chatId, this.config)
+  }
+
+  private isMutedChat(chatId: string): boolean {
+    if (isMuted(chatId, this.config)) return true
+    return this.config.respectPhoneMute === true && this.isPhoneMuted(chatId)
+  }
+
+  private recordMute(id: string, muteEndTime: number | Long | null | undefined): void {
+    const key = normalizeJid(id)
+    if (muteEndTime === null || muteEndTime === undefined) {
+      this.chatMuteEnd.set(key, null)
+      return
+    }
+    const n = typeof muteEndTime === 'number' ? muteEndTime : Number(muteEndTime.toString())
+    this.chatMuteEnd.set(key, Number.isFinite(n) ? n : null)
+  }
+
+  /** Muted in WhatsApp itself right now (negative = "always"; otherwise an epoch in s or ms). */
+  isPhoneMuted(chatId: string): boolean {
+    const v = this.chatMuteEnd.get(normalizeJid(chatId))
+    if (v === undefined || v === null || v === 0) return false
+    if (v < 0) return true
+    const ms = v > 1e12 ? v : v * 1000
+    return ms > Date.now()
+  }
+
+  /** User parts of every id WhatsApp may use for the linked account (phone JID and LID). */
+  private ownUserParts(): Set<string> {
+    const out = new Set<string>()
+    const user = this.socket?.user as { id?: string; lid?: string } | undefined
+    const me = this.creds?.me as { id?: string; lid?: string } | undefined
+    for (const jid of [user?.id, user?.lid, me?.id, me?.lid]) {
+      if (jid) out.add(userPart(jid))
+    }
+    return out
   }
 
   private maybeRestoreCredsFromBackup(authDir: string): void {
@@ -621,6 +665,13 @@ export class WhatsAppMonitor {
           }
         }
 
+        // Muted chats are dropped even under allowAll / --all. Either address
+        // form counts, and the phone's own mute state is honored on request.
+        if (this.isMutedChat(chatId) || (chat.alt && this.isMutedChat(chat.alt))) {
+          this.log(`Skipping muted chat: ${chatId}`)
+          continue
+        }
+
         // Filter based on allowlist (unless skipAllowlist is set). Either
         // address form of the chat may be the one the user allowlisted.
         if (this.shouldFilter(chatId) && (!chat.alt || this.shouldFilter(chat.alt))) continue
@@ -773,9 +824,26 @@ export class WhatsAppMonitor {
       }
     })
 
+    this.socket.ev.on('chats.upsert', (chats) => {
+      this.emitRawEvent('chats.upsert', chats)
+      for (const chat of chats) {
+        if (chat.id) this.recordMute(chat.id, chat.muteEndTime)
+      }
+    })
+
+    this.socket.ev.on('chats.update', (updates) => {
+      this.emitRawEvent('chats.update', updates)
+      for (const u of updates) {
+        if (u.id && u.muteEndTime !== undefined) this.recordMute(u.id, u.muteEndTime)
+      }
+    })
+
     this.socket.ev.on('messaging-history.set', (data) => {
       this.emitRawEvent('messaging-history.set', data)
       const { chats, contacts, messages, syncType, progress, isLatest } = data
+      for (const chat of chats) {
+        if (chat.id && chat.muteEndTime !== undefined) this.recordMute(chat.id, chat.muteEndTime)
+      }
       this.log(`messaging-history.set: syncType=${syncType}, progress=${progress}, isLatest=${isLatest}, received ${chats.length} chats, ${contacts.length} contacts, ${messages.length} messages`)
 
       // Invoke raw history sync callbacks first (unfiltered, untransformed)
@@ -1120,6 +1188,13 @@ export class WhatsAppMonitor {
 
     let quotedMessage: MonitorMessage['quotedMessage']
     const contextInfo = this.getContextInfo(msg.message)
+    const own = this.ownUserParts()
+    const isMentioned =
+      !fromMe && Boolean(contextInfo?.mentionedJid?.some((j) => typeof j === 'string' && own.has(userPart(j))))
+    const isReplyToMe =
+      !fromMe &&
+      Boolean(contextInfo?.quotedMessage) &&
+      Boolean(contextInfo?.participant && own.has(userPart(contextInfo.participant)))
     if (contextInfo?.quotedMessage) {
       const quotedContent = this.extractMessageContent(contextInfo.quotedMessage)
       quotedMessage = {
@@ -1146,6 +1221,8 @@ export class WhatsAppMonitor {
       fromMe,
       chatIdAlt: chat.alt,
       senderAlt,
+      isMentioned,
+      isReplyToMe,
       quotedMessage,
       rawMessage: msg,
     }

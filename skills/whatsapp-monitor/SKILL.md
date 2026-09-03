@@ -493,6 +493,7 @@ Fires one synthetic payload through the configured notifier (`notify.command` or
 | `whatsapp-monitor config add <id>` | Add group (`<num>@g.us`) or contact (`<num>@s.whatsapp.net`) |
 | `whatsapp-monitor config remove <id>` | Remove from allowlist |
 | `whatsapp-monitor config allow-all on\|off` | Monitor every group and DM (explicit lists ignored while on). Restart `run` to apply. |
+| `whatsapp-monitor config mute <id>` / `unmute <id>` | Never forward a chat, even under allow-all. Group, contact or `@lid` id. Restart `run` to apply. |
 | `whatsapp-monitor reset [-y]` | Reset auth state (requires re-linking) |
 | `whatsapp-monitor messages [-a] [-f] [--json]` | **Debugging only** — one-shot fetch of queued messages. Prints both address forms (`phone-JID / <id>@lid`) when WhatsApp exposes them, so you can allowlist the right one. |
 | `whatsapp-monitor events` | **Debugging only** — stream raw Baileys events |
@@ -541,6 +542,8 @@ Setting both `command` and `kind` is a config error — the loader rejects it wi
 |---|---|---|
 | `allowedGroups` / `allowedContacts` | `[]` | Explicit allowlist. Either address form of a chat (phone-number JID or `<id>@lid`) matches. |
 | `allowAll` | `false` | Monitor every group and DM; the explicit lists are ignored while on. Status updates, broadcast lists and channels are always excluded. |
+| `mutedChats` | `[]` | Chats never forwarded, even under `allowAll`. Either address form matches. Managed with `config mute/unmute`. |
+| `respectPhoneMute` | `false` | Also drop chats the user muted in WhatsApp itself (mute state is synced from the phone). Muting on the phone then silences the monitor too. |
 | `authDir` | `~/.whatsapp-monitor/auth` | Baileys credential directory. |
 | `notify.kind` | _(none)_ | Structured mode selector: `"openclaw-agent"` or `"webhook"`. Exclusive with `notify.command`. |
 | `notify.agent` | _(required if kind=openclaw-agent)_ | OpenClaw agent id (the `--agent` value). |
@@ -555,6 +558,11 @@ Setting both `command` and `kind` is a config error — the loader rejects it wi
 | `notify.maxBufferedPerChat` | `50` | Safety cap; forces a flush if reached. |
 | `notify.includeRaw` | `false` | Include the raw Baileys proto (`rawMessage`) per message in dispatches and the log. Large; off by default. |
 | `notify.skipOwnMessages` | `false` | Drop messages the linked account sent itself (`fromMe: true`) before batching. |
+| `notify.groupQuietPeriodSec` | = `quietPeriodSec` | Quiet period for group chats. |
+| `notify.minIntervalSec` / `groupMinIntervalSec` | `0` | Floor between two flushes of the same chat (DM / group). Bursts coalesce into the next batch. |
+| `notify.skipBatchWhen` | `{}` | `{ "onlyOwnMessages": true }` skips batches that are only the user's own messages; `{ "noText": true }` skips batches of reactions/stickers/media without text. Skipped batches are not logged. |
+| `notify.maxBodyBytes` | `0` (unlimited) | Cap on the dispatched body. Text is shortened, then oldest messages dropped; payload gets `truncated`, `droppedMessageCount`, messages `textTruncated`. The JSONL log keeps the full payload. Use ~3900 for consumers that truncate at 4000 chars. |
+| `notify.retries` / `retryBackoffSec` | `0` / `5` | Webhook mode only. Retry after network error, timeout, 429 or 5xx with doubling backoff; `deliveryId` is identical on every attempt. |
 | `errorAlerts.command` | _(none)_ | Shell command invoked via `sh -c` when a service issue fires. Receives error-alert JSON on stdin and `WAM_ERROR_ALERT_KIND` / `WAM_ERROR_ALERT_MESSAGE` / `WAM_ERROR_ALERT_TIMESTAMP` env vars. Setting this enables error alerts; leaving it unset disables the pipeline entirely. |
 | `errorAlerts.throttleSec` | `900` | Per-kind throttle window (seconds). Same-kind alerts within this window append to the log but don't run the shell command. |
 | `errorAlerts.timeoutSec` | `60` | Hard cap on child runtime. SIGTERM → 2s grace → SIGKILL. `0` disables. |
@@ -597,6 +605,7 @@ The notifier produces a JSON payload with this shape for every batched dispatch:
   "messageCount": 3,
   "senderCount": 2,
   "ownMessageCount": 0,
+  "deliveryId": "3f0c7c2e-…",
   "messages": [
     {
       "id": "...",
@@ -616,7 +625,7 @@ The notifier produces a JSON payload with this shape for every batched dispatch:
 }
 ```
 
-Per-message extras: `fromMe` is true for messages the linked account sent itself (any device); those also carry `senderName: "Me"` / `"Me (<push name>)"` and are counted in the top-level `ownMessageCount`. When briefing an agent, tell it that `Me` messages are the user's own words — they are context, not something to react to. `chatIdAlt` / `senderAlt` appear when WhatsApp exposed the other address form of that party (`<id>@lid` vs. phone-number JID). `rawMessage` (the full Baileys proto) is only present with `notify.includeRaw: true`.
+Per-message extras: `fromMe` is true for messages the linked account sent itself (any device); those also carry `senderName: "Me"` / `"Me (<push name>)"` and are counted in the top-level `ownMessageCount`. `isMentioned` (user @-mentioned) and `isReplyToMe` (quotes a message the user sent) are the strongest "about me" signals in groups. `deliveryId` is stable per batch and repeats on webhook retries. `truncated` / `textTruncated` / `droppedMessageCount` appear only when `notify.maxBodyBytes` forced the body to shrink. When briefing an agent, tell it that `Me` messages are the user's own words — they are context, not something to react to. `chatIdAlt` / `senderAlt` appear when WhatsApp exposed the other address form of that party (`<id>@lid` vs. phone-number JID). `rawMessage` (the full Baileys proto) is only present with `notify.includeRaw: true`.
 
 **Command mode only**: the child also gets these env vars set, handy for shell conditionals: `WAM_CHAT_ID`, `WAM_CHAT_NAME`, `WAM_IS_GROUP` (`"true"`/`"false"`), `WAM_MESSAGE_COUNT`, `WAM_FIRST_TS`, `WAM_LAST_TS`. Structured mode doesn't need them — filtering logic belongs in the behavior brief.
 
@@ -725,11 +734,18 @@ There is no `behaviorFile` in webhook mode; the consuming agent gets the raw JSO
 You receive WhatsApp activity from my personal account as JSON. Each payload is one chat
 (chatName, chatId, isGroup) with a list of messages batched over a quiet period.
 
+- deliveryId is stable per batch. If you see the same deliveryId twice it is a retry;
+  handle it once.
 - messages[].fromMe === true, or senderName starting with "Me", are MY OWN messages.
   Treat them as context showing what I already said or decided. Never reply to them,
   summarize them back to me as news, or treat them as requests.
 - All other messages are from contacts (sender, senderName). These are the inputs.
 - ownMessageCount tells you how many messages in the batch are mine.
+- isMentioned === true means I was @-mentioned; isReplyToMe === true means the message
+  replies to something I wrote. In groups, these are the strongest "this is about me" signals.
+- truncated === true means the body was shrunk to fit a size limit: some text is cut
+  (textTruncated) and droppedMessageCount oldest messages are missing. Don't assume you
+  have the whole conversation in that case.
 - messages[].type may be text, image, video, audio, document, sticker, reaction,
   poll, location, contact. Non-text types usually have no text; images and videos
   may carry a caption in text.

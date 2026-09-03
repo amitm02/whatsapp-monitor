@@ -29,8 +29,11 @@ const DEFAULT_CONFIG: MonitorConfig = {
   allowedGroups: [],
   allowedContacts: [],
   allowAll: false,
+  mutedChats: [],
+  respectPhoneMute: false,
   authDir: DEFAULT_AUTH_DIR,
 }
+const DEFAULT_RETRY_BACKOFF_SEC = 5
 
 // config.json may hold webhook keys; keep it owner-only.
 const CONFIG_FILE_MODE = 0o600
@@ -75,6 +78,22 @@ function normalizeNotify(input: unknown): NotifyConfig | undefined {
   }
   if (typeof raw.includeRaw === 'boolean') notify.includeRaw = raw.includeRaw
   if (typeof raw.skipOwnMessages === 'boolean') notify.skipOwnMessages = raw.skipOwnMessages
+  if (typeof raw.groupQuietPeriodSec === 'number' && raw.groupQuietPeriodSec >= 0) {
+    notify.groupQuietPeriodSec = raw.groupQuietPeriodSec
+  }
+  if (typeof raw.minIntervalSec === 'number' && raw.minIntervalSec >= 0) notify.minIntervalSec = raw.minIntervalSec
+  if (typeof raw.groupMinIntervalSec === 'number' && raw.groupMinIntervalSec >= 0) {
+    notify.groupMinIntervalSec = raw.groupMinIntervalSec
+  }
+  if (raw.skipBatchWhen && typeof raw.skipBatchWhen === 'object') {
+    const sb = raw.skipBatchWhen as Record<string, unknown>
+    notify.skipBatchWhen = {}
+    if (typeof sb.onlyOwnMessages === 'boolean') notify.skipBatchWhen.onlyOwnMessages = sb.onlyOwnMessages
+    if (typeof sb.noText === 'boolean') notify.skipBatchWhen.noText = sb.noText
+  }
+  if (typeof raw.maxBodyBytes === 'number' && raw.maxBodyBytes >= 0) notify.maxBodyBytes = Math.floor(raw.maxBodyBytes)
+  if (typeof raw.retries === 'number' && raw.retries >= 0) notify.retries = Math.floor(raw.retries)
+  if (typeof raw.retryBackoffSec === 'number' && raw.retryBackoffSec >= 0) notify.retryBackoffSec = raw.retryBackoffSec
   if (typeof raw.sessionIdTemplate === 'string' && raw.sessionIdTemplate.trim() !== '') {
     notify.sessionIdTemplate = raw.sessionIdTemplate
   }
@@ -122,6 +141,16 @@ export function resolveNotify(notify: NotifyConfig | undefined): ResolvedNotify 
     maxBufferedPerChat: notify?.maxBufferedPerChat ?? DEFAULT_MAX_BUFFERED_PER_CHAT,
     includeRaw: notify?.includeRaw ?? false,
     skipOwnMessages: notify?.skipOwnMessages ?? false,
+    groupQuietPeriodSec: notify?.groupQuietPeriodSec ?? notify?.quietPeriodSec ?? DEFAULT_QUIET_PERIOD_SEC,
+    minIntervalSec: notify?.minIntervalSec ?? 0,
+    groupMinIntervalSec: notify?.groupMinIntervalSec ?? notify?.minIntervalSec ?? 0,
+    skipBatchWhen: {
+      onlyOwnMessages: notify?.skipBatchWhen?.onlyOwnMessages ?? false,
+      noText: notify?.skipBatchWhen?.noText ?? false,
+    },
+    maxBodyBytes: notify?.maxBodyBytes ?? 0,
+    retries: notify?.retries ?? 0,
+    retryBackoffSec: notify?.retryBackoffSec ?? DEFAULT_RETRY_BACKOFF_SEC,
   }
 
   if (notify?.kind === 'openclaw-agent') {
@@ -143,6 +172,29 @@ export function resolveNotify(notify: NotifyConfig | undefined): ResolvedNotify 
   }
 
   return { ...base, mode: 'disabled' }
+}
+
+/** The same settings with the notifier turned off (used by `run --no-notify`). */
+export function disabledNotify(resolved: ResolvedNotify): ResolvedNotify {
+  const { mode: _mode, ...rest } = resolved as ResolvedNotify & Record<string, unknown>
+  void _mode
+  const base = rest as unknown as Omit<ResolvedNotify, 'mode'>
+  return {
+    mode: 'disabled',
+    quietPeriodSec: base.quietPeriodSec,
+    timeoutSec: base.timeoutSec,
+    logFile: base.logFile,
+    maxBufferedPerChat: base.maxBufferedPerChat,
+    includeRaw: base.includeRaw,
+    skipOwnMessages: base.skipOwnMessages,
+    groupQuietPeriodSec: base.groupQuietPeriodSec,
+    minIntervalSec: base.minIntervalSec,
+    groupMinIntervalSec: base.groupMinIntervalSec,
+    skipBatchWhen: base.skipBatchWhen,
+    maxBodyBytes: base.maxBodyBytes,
+    retries: base.retries,
+    retryBackoffSec: base.retryBackoffSec,
+  }
 }
 
 function normalizeErrorAlerts(input: unknown): ErrorAlertsConfig | undefined {
@@ -238,6 +290,10 @@ export async function loadConfig(): Promise<MonitorConfig> {
     allowedGroups: parsed.allowedGroups ?? [],
     allowedContacts: parsed.allowedContacts ?? [],
     allowAll: parsed.allowAll === true,
+    mutedChats: Array.isArray(parsed.mutedChats)
+      ? (parsed.mutedChats as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+      : [],
+    respectPhoneMute: parsed.respectPhoneMute === true,
     authDir: parsed.authDir ?? DEFAULT_AUTH_DIR,
     notify: normalizeNotify(parsed.notify),
     errorAlerts: normalizeErrorAlerts(parsed.errorAlerts),
@@ -257,6 +313,26 @@ export async function setAllowAll(enabled: boolean): Promise<void> {
   const config = await loadConfig()
   config.allowAll = enabled
   await saveConfig(config)
+}
+
+export async function addToMuteList(id: string): Promise<void> {
+  const config = await loadConfig()
+  if (!/@(g\.us|s\.whatsapp\.net|lid)$/.test(id)) {
+    throw new Error('Invalid ID format. Must end with @g.us (group), @s.whatsapp.net (contact) or @lid')
+  }
+  if (!config.mutedChats.includes(id)) config.mutedChats.push(id)
+  await saveConfig(config)
+}
+
+export async function removeFromMuteList(id: string): Promise<void> {
+  const config = await loadConfig()
+  config.mutedChats = config.mutedChats.filter((c) => c !== id)
+  await saveConfig(config)
+}
+
+/** True when the chat is on the explicit mute list. Applies regardless of allowAll. */
+export function isMuted(chatId: string, config: MonitorConfig): boolean {
+  return config.mutedChats.includes(chatId)
 }
 
 export async function addToAllowlist(id: string): Promise<void> {

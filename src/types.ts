@@ -12,6 +12,20 @@ export interface NotifyConfig {
   includeRaw?: boolean
   /** Drop messages sent by the linked account itself before batching. Default false. */
   skipOwnMessages?: boolean
+  /** Quiet period for group chats (seconds). Defaults to quietPeriodSec. */
+  groupQuietPeriodSec?: number
+  /** Minimum seconds between two flushes of the same chat. Default 0 (no floor). */
+  minIntervalSec?: number
+  /** Same, for group chats. Defaults to minIntervalSec. */
+  groupMinIntervalSec?: number
+  /** Skip whole batches that carry no signal. All default false. */
+  skipBatchWhen?: { onlyOwnMessages?: boolean; noText?: boolean }
+  /** Max serialized payload size in bytes for the dispatched body. 0 = unlimited. Text is shortened, then oldest messages dropped. */
+  maxBodyBytes?: number
+  /** Webhook mode: retries after a network error, timeout, 429 or 5xx. Default 0. */
+  retries?: number
+  /** Webhook mode: base backoff between retries (seconds, doubles each attempt). Default 5. */
+  retryBackoffSec?: number
   sessionIdTemplate?: string
   behaviorFile?: string
   quietPeriodSec?: number
@@ -71,6 +85,13 @@ export interface ResolvedNotifyBase {
   maxBufferedPerChat: number
   includeRaw: boolean
   skipOwnMessages: boolean
+  groupQuietPeriodSec: number
+  minIntervalSec: number
+  groupMinIntervalSec: number
+  skipBatchWhen: { onlyOwnMessages: boolean; noText: boolean }
+  maxBodyBytes: number
+  retries: number
+  retryBackoffSec: number
 }
 
 export interface ResolvedNotifyCommand extends ResolvedNotifyBase {
@@ -110,12 +131,18 @@ export interface MonitorConfig {
    * the allowlist is ignored while this is true.
    */
   allowAll?: boolean
+  /** Chats never forwarded, even under allowAll. Either address form (phone JID or @lid) matches. */
+  mutedChats: string[]
+  /** Also drop chats the user muted in WhatsApp itself (mute state is synced from the phone). Default false. */
+  respectPhoneMute?: boolean
   authDir: string
   notify?: NotifyConfig
   errorAlerts?: ErrorAlertsConfig
 }
 
 export interface NotificationPayload {
+  /** Stable per-batch id. A retried delivery reuses it, so consumers can dedupe. */
+  deliveryId: string
   chatId: string
   chatName?: string
   isGroup: boolean
@@ -125,6 +152,10 @@ export interface NotificationPayload {
   senderCount: number
   /** How many of `messages` were sent by the linked account itself (`fromMe: true`). */
   ownMessageCount: number
+  /** Set when the body was shrunk to fit `notify.maxBodyBytes` (text shortened and/or oldest messages dropped). */
+  truncated?: boolean
+  /** Oldest messages removed to fit `maxBodyBytes`. `messageCount` still reports the original count. */
+  droppedMessageCount?: number
   messages: MonitorMessage[]
 }
 
@@ -180,6 +211,12 @@ export interface MonitorMessage {
   chatIdAlt?: string
   /** Alternate address for the sender (same convention as `chatIdAlt`). */
   senderAlt?: string
+  /** The linked account is @-mentioned in this message. */
+  isMentioned: boolean
+  /** This message quotes/replies to a message the linked account sent. */
+  isReplyToMe: boolean
+  /** `text` was shortened to fit `notify.maxBodyBytes`. */
+  textTruncated?: boolean
   quotedMessage?: QuotedMessage
   rawMessage?: unknown
 }

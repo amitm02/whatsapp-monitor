@@ -151,13 +151,17 @@ Non-zero exits are logged to stderr but don't crash the service. Invocations for
   "messageCount": 3,
   "senderCount": 2,
   "ownMessageCount": 1,
+  "deliveryId": "3f0c7c2e-…",          // stable per batch; a retried delivery reuses it
+  "truncated": false,                   // true when shrunk to fit notify.maxBodyBytes
   "messages": [
-    { "id": "...", "sender": "...", "senderName": "Mom", "text": "...", "timestamp": 1713300000000, "type": "text", "upsertType": "notify", "chatId": "1234567890@g.us", "isGroup": true, "fromMe": false },
-    { "id": "...", "sender": "<your jid>", "senderName": "Me (Dana)", "text": "...", "timestamp": 1713300060000, "type": "text", "upsertType": "notify", "chatId": "1234567890@g.us", "isGroup": true, "fromMe": true },
+    { "id": "...", "sender": "...", "senderName": "Mom", "text": "...", "timestamp": 1713300000000, "type": "text", "upsertType": "notify", "chatId": "1234567890@g.us", "isGroup": true, "fromMe": false, "isMentioned": true, "isReplyToMe": false },
+    { "id": "...", "sender": "<your jid>", "senderName": "Me (Dana)", "text": "...", "timestamp": 1713300060000, "type": "text", "upsertType": "notify", "chatId": "1234567890@g.us", "isGroup": true, "fromMe": true, "isMentioned": false, "isReplyToMe": false },
     // ...
   ]
 }
 ```
+
+`isMentioned` is true when you are @-mentioned; `isReplyToMe` when the message quotes something you sent. In groups those two carry most of the "is this about me" signal. When a body had to be shrunk, `truncated: true` is set, shortened messages carry `textTruncated: true`, and `droppedMessageCount` says how many of the oldest messages were left out (`messageCount` keeps the original count).
 
 When `quietPeriodSec: 0`, the same shape is emitted with `messageCount: 1` per message — consumers don't need to branch on two shapes.
 
@@ -171,11 +175,18 @@ Whatever sits behind the notifier — a Cursor Automation, an OpenClaw agent, yo
 You receive WhatsApp activity from my personal account as JSON. Each payload is one chat
 (chatName, chatId, isGroup) with a list of messages batched over a quiet period.
 
+- deliveryId is stable per batch. If you see the same deliveryId twice it is a retry;
+  handle it once.
 - messages[].fromMe === true, or senderName starting with "Me", are MY OWN messages.
   Treat them as context showing what I already said or decided. Never reply to them,
   summarize them back to me as news, or treat them as requests.
 - All other messages are from contacts (sender, senderName). These are the inputs.
 - ownMessageCount tells you how many messages in the batch are mine.
+- isMentioned === true means I was @-mentioned; isReplyToMe === true means the message
+  replies to something I wrote. In groups, these are the strongest "this is about me" signals.
+- truncated === true means the body was shrunk to fit a size limit: some text is cut
+  (textTruncated) and droppedMessageCount oldest messages are missing. Don't assume you
+  have the whole conversation in that case.
 - messages[].type may be text, image, video, audio, document, sticker, reaction,
   poll, location, contact. Non-text types usually have no text; images and videos
   may carry a caption in text.
@@ -206,6 +217,39 @@ Then add what you actually want done with the content: which chats or topics mat
 | `maxBufferedPerChat` | `50` | Safety cap on buffered messages per chat before forced flush. |
 | `includeRaw` | `false` | Include the raw Baileys proto (`rawMessage`) in each message. Off by default: it is large and noisy. |
 | `skipOwnMessages` | `false` | Drop messages sent by the linked account itself (`fromMe`) before batching. |
+| `groupQuietPeriodSec` | = `quietPeriodSec` | Quiet period for group chats. |
+| `minIntervalSec` | `0` | Floor between two flushes of the same chat. New messages keep accumulating into the next batch until it elapses. |
+| `groupMinIntervalSec` | = `minIntervalSec` | Same, for group chats. |
+| `skipBatchWhen.onlyOwnMessages` | `false` | Don't dispatch a batch that contains only your own messages. |
+| `skipBatchWhen.noText` | `false` | Don't dispatch a batch where every message is a reaction, sticker, or media with no text/caption. |
+| `maxBodyBytes` | `0` (unlimited) | Cap on the dispatched JSON body. Over the cap: secondary fields go first, then message text is shortened, then the oldest messages are dropped. Always valid JSON. The log keeps the full payload. |
+| `retries` | `0` | Webhook mode: retries after a network error, timeout, 429 or 5xx. Other 4xx are not retried. `deliveryId` stays the same across attempts. |
+| `retryBackoffSec` | `5` | Base delay between retries; doubles each attempt with jitter, capped at 5 min. |
+
+### Controlling volume
+
+Under `allowAll`, a busy account can wake the consumer every minute. Three levers, all off by default:
+
+```json
+"notify": {
+  "quietPeriodSec": 30,
+  "groupQuietPeriodSec": 90,
+  "minIntervalSec": 120,
+  "groupMinIntervalSec": 300,
+  "skipBatchWhen": { "onlyOwnMessages": true, "noText": true },
+  "maxBodyBytes": 3900,
+  "retries": 3
+}
+```
+
+plus a mute list at the top level of the config, which applies even under `allowAll`:
+
+```bash
+whatsapp-monitor config mute 1234567890-1500000000@g.us
+whatsapp-monitor config unmute 1234567890-1500000000@g.us
+```
+
+Set `"respectPhoneMute": true` at the top level to also drop any chat you have muted in WhatsApp itself; the mute state is synced from the phone, so muting on the phone is enough.
 
 ### Recipes
 
@@ -318,6 +362,7 @@ pm2 save
 | `whatsapp-monitor groups` | List available groups with their IDs. |
 | `whatsapp-monitor config add/remove/list` | Manage the allowlist. |
 | `whatsapp-monitor config allow-all on\|off` | Monitor every group and DM instead of an explicit allowlist. |
+| `whatsapp-monitor config mute/unmute <id>` | Never forward a chat, even under allow-all. |
 | `whatsapp-monitor reset` | Reset auth state (requires re-linking). |
 
 ### Debugging / inspection commands
@@ -341,6 +386,8 @@ Stored at `~/.whatsapp-monitor/config.json`:
   "allowedGroups": ["1234567890@g.us"],
   "allowedContacts": ["1234567890@s.whatsapp.net"],
   "allowAll": false,
+  "mutedChats": [],
+  "respectPhoneMute": false,
   "authDir": "/Users/you/.whatsapp-monitor/auth",
   "notify": {
     "kind": "openclaw-agent",
@@ -411,8 +458,11 @@ interface MonitorMessage {
   upsertType: 'notify' | 'append' | 'unknown'
   isGroup: boolean
   fromMe: boolean
+  isMentioned: boolean // you are @-mentioned
+  isReplyToMe: boolean // quotes a message you sent
   chatIdAlt?: string   // other address form of the chat (LID vs phone JID), when known
   senderAlt?: string   // same, for the sender
+  textTruncated?: boolean // text shortened to fit notify.maxBodyBytes
   quotedMessage?: { id: string; sender: string; text?: string }
 }
 ```

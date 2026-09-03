@@ -4,6 +4,8 @@ import {
   addToAllowlist,
   removeFromAllowlist,
   setAllowAll,
+  addToMuteList,
+  removeFromMuteList,
   getConfigPath,
 } from '../../config.js'
 
@@ -40,7 +42,37 @@ configCommand
         console.log(`  - ${id}`)
       }
     }
+    console.log('\nMuted chats (never forwarded, even with allow-all):')
+    if (config.mutedChats.length === 0) {
+      console.log('  (none)')
+    } else {
+      for (const id of config.mutedChats) {
+        console.log(`  - ${id}`)
+      }
+    }
+    if (config.respectPhoneMute) console.log('  + chats muted in WhatsApp on the phone (respectPhoneMute)')
     console.log('')
+  })
+
+configCommand
+  .command('mute <id>')
+  .description('Never forward this chat, even with allow-all on (group, contact or @lid id)')
+  .action(async (id: string) => {
+    try {
+      await addToMuteList(id)
+      console.log(`Muted ${id}. Restart \`whatsapp-monitor run\` to apply.`)
+    } catch (error) {
+      console.error(`Error: ${(error as Error).message}`)
+      process.exit(1)
+    }
+  })
+
+configCommand
+  .command('unmute <id>')
+  .description('Remove a chat from the mute list')
+  .action(async (id: string) => {
+    await removeFromMuteList(id)
+    console.log(`Unmuted ${id}. Restart \`whatsapp-monitor run\` to apply.`)
   })
 
 configCommand

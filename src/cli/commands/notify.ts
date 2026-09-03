@@ -119,6 +119,7 @@ notifyCommand
 function syntheticPayload(): NotificationPayload {
   const now = Math.floor(Date.now() / 1000) * 1000
   return {
+    deliveryId: `test-${now}`,
     chatId: 'test@g.us',
     chatName: 'whatsapp-monitor test',
     isGroup: true,
@@ -140,6 +141,8 @@ function syntheticPayload(): NotificationPayload {
         upsertType: 'notify',
         isGroup: true,
         fromMe: false,
+        isMentioned: false,
+        isReplyToMe: false,
       },
     ],
   }

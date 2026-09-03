@@ -3,7 +3,8 @@ import { join } from 'path'
 import { createClient } from '../utils.js'
 import { Notifier } from '../../notifier.js'
 import { Dispatcher, type DispatchResult } from '../../dispatcher.js'
-import { resolveNotify, resolveErrorAlerts, getConfigDir, hasExistingAuth, hasAllowlist } from '../../config.js'
+import type { NotificationPayload } from '../../types.js'
+import { resolveNotify, resolveErrorAlerts, getConfigDir, hasExistingAuth, hasAllowlist, disabledNotify } from '../../config.js'
 import { acquireLock } from '../../lockfile.js'
 import { writeRuntimeState, clearRuntimeState } from '../../runtime-state.js'
 import { ErrorAlerter, defaultErrorAlertStatePath } from '../../error-alerts.js'
@@ -90,17 +91,7 @@ export const runCommand = new Command('run')
 
     const baseResolved = resolveNotify(config.notify)
     const notifyResolved: ReturnType<typeof resolveNotify> =
-      options.notify === false && baseResolved.mode !== 'disabled'
-        ? {
-            mode: 'disabled',
-            quietPeriodSec: baseResolved.quietPeriodSec,
-            timeoutSec: baseResolved.timeoutSec,
-            logFile: baseResolved.logFile,
-            maxBufferedPerChat: baseResolved.maxBufferedPerChat,
-            includeRaw: baseResolved.includeRaw,
-            skipOwnMessages: baseResolved.skipOwnMessages,
-          }
-        : baseResolved
+      options.notify === false && baseResolved.mode !== 'disabled' ? disabledNotify(baseResolved) : baseResolved
 
     logInfo(
       config.allowAll
@@ -126,7 +117,18 @@ export const runCommand = new Command('run')
     logInfo(
       `payload: rawMessage ${notifyResolved.includeRaw ? 'included' : 'stripped'}; own messages ${notifyResolved.skipOwnMessages ? 'skipped' : 'included'}`
     )
-    logInfo(`quiet period: ${notifyResolved.quietPeriodSec}s (per chat)`)
+    logInfo(
+      `quiet period: ${notifyResolved.quietPeriodSec}s DM / ${notifyResolved.groupQuietPeriodSec}s group; min interval per chat: ${notifyResolved.minIntervalSec}s DM / ${notifyResolved.groupMinIntervalSec}s group`
+    )
+    logInfo(
+      `muted chats: ${config.mutedChats.length}${config.respectPhoneMute ? ' + chats muted on the phone' : ''}`
+    )
+    const sb = notifyResolved.skipBatchWhen
+    const skipRules = [sb.onlyOwnMessages ? 'onlyOwnMessages' : '', sb.noText ? 'noText' : ''].filter(Boolean)
+    logInfo(`skip batches when: ${skipRules.length ? skipRules.join(', ') : '(never)'}`)
+    logInfo(
+      `body limit: ${notifyResolved.maxBodyBytes > 0 ? notifyResolved.maxBodyBytes + ' bytes' : 'none'}; webhook retries: ${notifyResolved.retries}`
+    )
     logInfo(`notify timeout: ${notifyResolved.timeoutSec === 0 ? 'disabled' : notifyResolved.timeoutSec + 's'}`)
 
     const errorAlertsResolved = resolveErrorAlerts(config.errorAlerts)
@@ -161,12 +163,20 @@ export const runCommand = new Command('run')
     let consecutiveDispatchFailures = 0
     const notifier = new Notifier({
       quietPeriodSec: notifyResolved.quietPeriodSec,
+      groupQuietPeriodSec: notifyResolved.groupQuietPeriodSec,
+      minIntervalSec: notifyResolved.minIntervalSec,
+      groupMinIntervalSec: notifyResolved.groupMinIntervalSec,
       maxBufferedPerChat: notifyResolved.maxBufferedPerChat,
       dispatch: async (payload) => {
         const bytes = Buffer.byteLength(JSON.stringify(payload), 'utf-8')
         const label = payload.chatName ? `"${payload.chatName}" (${payload.chatId})` : payload.chatId
+        const skipReason = batchSkipReason(payload, notifyResolved.skipBatchWhen)
+        if (skipReason) {
+          logInfo(`skipped batch chat=${label} msgs=${payload.messageCount} reason=${skipReason}`)
+          return
+        }
         logInfo(
-          `flushed batch chat=${label} msgs=${payload.messageCount} senders=${payload.senderCount} bytes=${bytes}`
+          `flushed batch chat=${label} msgs=${payload.messageCount} senders=${payload.senderCount} own=${payload.ownMessageCount} bytes=${bytes} id=${payload.deliveryId.slice(0, 8)}`
         )
         const result = await dispatcher.dispatch(payload)
         if (result) {
@@ -396,11 +406,30 @@ function logFlushResult(log: (msg: string) => void, result: DispatchResult): voi
     return
   }
   if (result.mode === 'webhook') {
-    log(`notify webhook http=${result.httpStatus ?? '?'} elapsed=${result.elapsedMs}ms bytes=${result.bytesWritten}`)
+    log(
+      `notify webhook http=${result.httpStatus ?? '?'} elapsed=${result.elapsedMs}ms bytes=${result.bytesWritten}${result.attempts > 1 ? ` attempts=${result.attempts}` : ''}`
+    )
     return
   }
   const exitLabel = result.signal ? `signal=${result.signal}` : `exit=${result.exitCode ?? '?'}`
   log(`notify ${exitLabel} elapsed=${result.elapsedMs}ms`)
+}
+
+/** Why a batch carries no signal worth a consumer wake-up, or null to dispatch it. */
+function batchSkipReason(
+  payload: NotificationPayload,
+  rules: { onlyOwnMessages: boolean; noText: boolean }
+): string | null {
+  if (rules.onlyOwnMessages && payload.messageCount > 0 && payload.ownMessageCount === payload.messageCount) {
+    return 'onlyOwnMessages'
+  }
+  if (rules.noText) {
+    const noSignal = payload.messages.every(
+      (m) => m.type === 'reaction' || m.type === 'sticker' || !m.text || m.text.trim() === ''
+    )
+    if (noSignal) return 'noText'
+  }
+  return null
 }
 
 function formatError(err: unknown): string {

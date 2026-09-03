@@ -1,7 +1,15 @@
+import { randomUUID } from 'crypto'
 import type { MonitorMessage, NotificationPayload } from './types.js'
 
 export interface NotifierOptions {
+  /** Per-chat quiet period (seconds) before a batch is flushed. 0 = no batching. */
   quietPeriodSec: number
+  /** Quiet period for group chats. Defaults to `quietPeriodSec`. */
+  groupQuietPeriodSec?: number
+  /** Minimum seconds between two flushes of the same chat. 0 = no floor. */
+  minIntervalSec?: number
+  /** Same, for group chats. Defaults to `minIntervalSec`. */
+  groupMinIntervalSec?: number
   maxBufferedPerChat: number
   dispatch: (payload: NotificationPayload) => void | Promise<void>
   onError?: (err: unknown, context: string) => void
@@ -10,11 +18,19 @@ export interface NotifierOptions {
 interface ChatBuffer {
   messages: MonitorMessage[]
   timer: NodeJS.Timeout | null
+  isGroup: boolean
 }
 
+/**
+ * Per-chat buffering. A chat's batch is flushed once it has been quiet for
+ * the quiet period AND at least `minIntervalSec` has passed since that
+ * chat's previous flush — so a chatty group can't wake the consumer every
+ * 40 seconds. The buffer cap (`maxBufferedPerChat`) still forces a flush.
+ */
 export class Notifier {
   private readonly opts: NotifierOptions
   private readonly buffers = new Map<string, ChatBuffer>()
+  private readonly lastFlushAt = new Map<string, number>()
   private closed = false
 
   constructor(opts: NotifierOptions) {
@@ -24,7 +40,7 @@ export class Notifier {
   push(message: MonitorMessage): void {
     if (this.closed) return
 
-    if (this.opts.quietPeriodSec <= 0) {
+    if (this.quietMs(message.isGroup) <= 0 && this.minIntervalMs(message.isGroup) <= 0) {
       void this.safeDispatch(buildPayload([message]))
       return
     }
@@ -37,15 +53,15 @@ export class Notifier {
         this.flushChatNow(message.chatId)
         return
       }
-      existing.timer = this.scheduleFlush(message.chatId)
+      existing.timer = this.scheduleFlush(message.chatId, message.isGroup)
       return
     }
 
-    const buffer: ChatBuffer = {
+    this.buffers.set(message.chatId, {
       messages: [message],
-      timer: this.scheduleFlush(message.chatId),
-    }
-    this.buffers.set(message.chatId, buffer)
+      isGroup: message.isGroup,
+      timer: this.scheduleFlush(message.chatId, message.isGroup),
+    })
   }
 
   async flush(chatId?: string): Promise<void> {
@@ -64,10 +80,30 @@ export class Notifier {
     await this.flush()
   }
 
-  private scheduleFlush(chatId: string): NodeJS.Timeout {
+  private quietMs(isGroup: boolean): number {
+    const sec = isGroup ? (this.opts.groupQuietPeriodSec ?? this.opts.quietPeriodSec) : this.opts.quietPeriodSec
+    return Math.max(0, sec) * 1000
+  }
+
+  private minIntervalMs(isGroup: boolean): number {
+    const base = this.opts.minIntervalSec ?? 0
+    const sec = isGroup ? (this.opts.groupMinIntervalSec ?? base) : base
+    return Math.max(0, sec) * 1000
+  }
+
+  /** Delay until this chat may flush: the quiet period, or longer if the per-chat floor hasn't elapsed. */
+  private delayMs(chatId: string, isGroup: boolean): number {
+    const quiet = this.quietMs(isGroup)
+    const floor = this.minIntervalMs(isGroup)
+    const last = this.lastFlushAt.get(chatId)
+    const untilFloor = last === undefined || floor <= 0 ? 0 : last + floor - Date.now()
+    return Math.max(quiet, untilFloor, 0)
+  }
+
+  private scheduleFlush(chatId: string, isGroup: boolean): NodeJS.Timeout {
     return setTimeout(() => {
       this.flushChatNow(chatId)
-    }, this.opts.quietPeriodSec * 1000)
+    }, this.delayMs(chatId, isGroup))
   }
 
   private flushChatNow(chatId: string): void {
@@ -80,6 +116,7 @@ export class Notifier {
     if (buffer.timer) clearTimeout(buffer.timer)
     this.buffers.delete(chatId)
     if (buffer.messages.length === 0) return
+    this.lastFlushAt.set(chatId, Date.now())
     await this.safeDispatch(buildPayload(buffer.messages))
   }
 
@@ -99,6 +136,7 @@ function buildPayload(messages: MonitorMessage[]): NotificationPayload {
   const last = messages[messages.length - 1]
   const senders = new Set(messages.map((m) => m.sender))
   return {
+    deliveryId: randomUUID(),
     chatId: first.chatId,
     chatName: first.chatName ?? last.chatName,
     isGroup: first.isGroup,

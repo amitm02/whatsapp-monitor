@@ -26,8 +26,10 @@ export interface DispatchResult {
   stderrPreview: string
   timedOut: boolean
   spawnError: string | null
-  /** webhook mode only: HTTP status of the response, or null if no response arrived. */
+  /** webhook mode only: HTTP status of the last response, or null if no response arrived. */
   httpStatus: number | null
+  /** Number of delivery attempts made (1 unless retries kicked in). */
+  attempts: number
   logAppended: boolean
   logError: string | null
 }
@@ -100,8 +102,15 @@ export class Dispatcher {
 
   private async runOne(payload: NotificationPayload): Promise<DispatchResult> {
     const outbound = this.opts.notify.includeRaw ? payload : stripRawMessages(payload)
-    const json = JSON.stringify(outbound)
-    const logResult = await this.appendLog(json)
+    // The log keeps the full payload; the consumer gets one shrunk to budget.
+    const logResult = await this.appendLog(JSON.stringify(outbound))
+    const fitted = fitToBudget(outbound, this.opts.notify.maxBodyBytes)
+    const json = fitted.json
+    if (fitted.payload.truncated && this.opts.onInfo) {
+      this.opts.onInfo(
+        `payload for ${payload.chatId} shrunk to ${Buffer.byteLength(json)} bytes (limit ${this.opts.notify.maxBodyBytes}); dropped ${fitted.payload.droppedMessageCount ?? 0} message(s)`
+      )
+    }
     const result: DispatchResult = {
       mode: this.opts.notify.mode,
       ranChild: false,
@@ -114,6 +123,7 @@ export class Dispatcher {
       timedOut: false,
       spawnError: null,
       httpStatus: null,
+      attempts: 0,
       logAppended: logResult.ok,
       logError: logResult.error,
     }
@@ -176,6 +186,31 @@ export class Dispatcher {
   private async execWebhook(params: { json: string; result: DispatchResult }): Promise<DispatchResult> {
     const { json, result } = params
     if (this.opts.notify.mode !== 'webhook') return result
+    const maxAttempts = 1 + Math.max(0, this.opts.notify.retries)
+    const start = Date.now()
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      result.attempts = attempt
+      result.spawnError = null
+      result.timedOut = false
+      result.httpStatus = null
+      result.exitCode = null
+      result.stdoutPreview = ''
+      result.stderrPreview = ''
+      await this.execWebhookOnce(json, result)
+      if (!isRetryableWebhookFailure(result) || attempt === maxAttempts || this.closed) break
+      const delayMs = retryDelayMs(this.opts.notify.retryBackoffSec, attempt)
+      if (this.opts.onInfo) {
+        const why = result.spawnError ?? (result.timedOut ? 'timeout' : `HTTP ${result.httpStatus}`)
+        this.opts.onInfo(`notify webhook attempt ${attempt}/${maxAttempts} failed (${why}); retrying in ${delayMs}ms`)
+      }
+      await new Promise((r) => setTimeout(r, delayMs))
+    }
+    result.elapsedMs = Date.now() - start
+    return result
+  }
+
+  private async execWebhookOnce(json: string, result: DispatchResult): Promise<void> {
+    if (this.opts.notify.mode !== 'webhook') return
     const timeoutSec = this.opts.notify.timeoutSec
     const start = Date.now()
 
@@ -189,7 +224,7 @@ export class Dispatcher {
     } catch (err) {
       result.spawnError = formatError(err)
       result.elapsedMs = Date.now() - start
-      return result
+      return
     }
     if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
       headers['Content-Type'] = 'application/json'
@@ -219,7 +254,6 @@ export class Dispatcher {
       if (timer) clearTimeout(timer)
       result.elapsedMs = Date.now() - start
     }
-    return result
   }
 
   private async appendLog(line: string): Promise<{ ok: boolean; error: string | null }> {
@@ -353,6 +387,70 @@ function stripRawMessages(payload: NotificationPayload): NotificationPayload {
       return copy
     }),
   }
+}
+
+/** Network errors, timeouts, 429 and 5xx are worth retrying; other 4xx are not. */
+function isRetryableWebhookFailure(r: DispatchResult): boolean {
+  if (r.timedOut) return true
+  if (r.spawnError) return !/environment variable .* is not set/.test(r.spawnError)
+  if (r.httpStatus === null) return false
+  return r.httpStatus === 429 || r.httpStatus >= 500
+}
+
+function retryDelayMs(baseSec: number, attempt: number): number {
+  const base = Math.max(0, baseSec) * 1000 * 2 ** (attempt - 1)
+  const jitter = 0.8 + Math.random() * 0.4
+  return Math.round(Math.min(base * jitter, 5 * 60 * 1000))
+}
+
+const TEXT_CAPS = [1500, 800, 400, 200, 100, 50]
+
+/**
+ * Shrink a payload to `maxBytes` of JSON without breaking it: first drop
+ * secondary fields, then shorten message text in steps, then drop the
+ * oldest messages. Marks what it did (`truncated`, `textTruncated`,
+ * `droppedMessageCount`). `maxBytes <= 0` disables.
+ */
+export function fitToBudget(
+  payload: NotificationPayload,
+  maxBytes: number
+): { json: string; payload: NotificationPayload } {
+  let json = JSON.stringify(payload)
+  if (maxBytes <= 0 || Buffer.byteLength(json, 'utf-8') <= maxBytes) return { json, payload }
+
+  const p: NotificationPayload = { ...payload, truncated: true, messages: payload.messages.map((m) => ({ ...m })) }
+  const fits = (): boolean => {
+    json = JSON.stringify(p)
+    return Buffer.byteLength(json, 'utf-8') <= maxBytes
+  }
+
+  for (const m of p.messages) {
+    delete m.chatIdAlt
+    delete m.senderAlt
+    delete m.rawMessage
+    if (m.quotedMessage?.text) m.quotedMessage = { ...m.quotedMessage, text: undefined }
+  }
+  if (fits()) return { json, payload: p }
+
+  for (const cap of TEXT_CAPS) {
+    for (const m of p.messages) {
+      if (m.text && m.text.length > cap) {
+        m.text = m.text.slice(0, cap) + '…'
+        m.textTruncated = true
+      }
+    }
+    if (fits()) return { json, payload: p }
+  }
+
+  let dropped = 0
+  while (p.messages.length > 1) {
+    p.messages.shift()
+    dropped++
+    p.droppedMessageCount = dropped
+    p.firstTimestamp = p.messages[0].timestamp
+    if (fits()) return { json, payload: p }
+  }
+  return { json, payload: p }
 }
 
 /** Expand `${VAR}` references from process.env. Throws on an unset variable. */
