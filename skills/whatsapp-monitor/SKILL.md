@@ -161,6 +161,8 @@ cat > ~/.whatsapp-monitor/behavior.md <<'EOF'
 EOF
 ```
 
+Also ask whether the user's **own** messages should be included. Default (`notify.skipOwnMessages: false`) includes them, labelled `senderName: "Me"` and `fromMe: true`, which gives the agent both sides of each conversation — usually what people want for context. If the user only wants inbound traffic, set `"skipOwnMessages": true` in the `notify` block.
+
 Make the brief specific. "Tell me if urgent" is too vague. Good briefs include: what counts as urgent for this user, which chats are noisier and need a higher bar, what the "non-urgent" destination is (end-of-day summary, a memory note, nothing at all), and what format the user wants the urgent notifications in.
 
 Confirm the brief with the user before continuing: read it back to them and ask "does this match what you want?"
@@ -649,7 +651,9 @@ Drop one of these into `~/.whatsapp-monitor/behavior.md` (or adapt to the user's
 
 > **Important phrasing note**: the agent's textual reply to `openclaw agent --message ...` goes to the service log, not to the user. When the brief says "notify me", "ping me", or "tell me," the agent must call one of its own configured messaging tools (Slack, Telegram, etc.) to reach the user — a plain reply is invisible. Phrase such instructions as **"call your <Slack/Telegram/whatever> tool"** so the agent doesn't assume its reply is enough.
 
-> **Test-noise rule worth including in every brief**: if a batch is obviously a self-sent test — single short message from the user's own contact id, content like "test", "בדיקה", "ping", "check", or similar — drop it. Don't notify, don't add it to the digest. Self-tests aren't signal and clutter end-of-day summaries.
+> **Own-messages rule worth including in every brief**: messages with `fromMe: true` (their `senderName` starts with `"Me"`) are the user's own words. They are context — what the user already said or decided — never a request to act on, never news to relay back. The payload's `ownMessageCount` says how many of the batch are the user's.
+
+> **Test-noise rule worth including in every brief**: if a batch is obviously a self-sent test — a single short `Me` message with content like "test", "בדיקה", "ping", "check", or similar — drop it. Don't notify, don't add it to the digest. Self-tests aren't signal and clutter end-of-day summaries.
 
 **Example A — relevance filter (recommended default)**:
 
@@ -711,6 +715,30 @@ For everything else, do nothing — don't log, don't summarize, don't call any t
 # whatsapp-monitor behavior
 
 Do not proactively contact me about WhatsApp batches. For every batch, write a short memory note so you can reference it later when I ask. When I do ask "what was on WhatsApp?" or similar (in our normal chat, not this session), recall and summarize from those notes.
+```
+
+**Example E — webhook consumer (Cursor Automation or any HTTP-triggered agent):**
+
+There is no `behaviorFile` in webhook mode; the consuming agent gets the raw JSON body. Put the payload contract in that agent's own prompt (e.g. the Cursor automation's instructions), then add the user's actual rules below it:
+
+```
+You receive WhatsApp activity from my personal account as JSON. Each payload is one chat
+(chatName, chatId, isGroup) with a list of messages batched over a quiet period.
+
+- messages[].fromMe === true, or senderName starting with "Me", are MY OWN messages.
+  Treat them as context showing what I already said or decided. Never reply to them,
+  summarize them back to me as news, or treat them as requests.
+- All other messages are from contacts (sender, senderName). These are the inputs.
+- ownMessageCount tells you how many messages in the batch are mine.
+- messages[].type may be text, image, video, audio, document, sticker, reaction,
+  poll, location, contact. Non-text types usually have no text; images and videos
+  may carry a caption in text.
+- quotedMessage, when present, is the message being replied to.
+- chatIdAlt / senderAlt are alternate ids for the same party; ignore them.
+- Timestamps are Unix milliseconds.
+
+I am the monitor's owner, not a participant you are talking to. Do not attempt to
+send WhatsApp messages; this pipeline is read-only.
 ```
 
 ### Filtering before the agent sees the payload (command mode)

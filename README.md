@@ -163,6 +163,32 @@ When `quietPeriodSec: 0`, the same shape is emitted with `messageCount: 1` per m
 
 `fromMe` marks messages the linked account sent itself (from the phone or another linked device). Those are also labelled `senderName: "Me"` (or `"Me (<push name>)"`) and counted in `ownMessageCount`, so an agent reading the payload as context can't mistake your words for a contact's. Set `notify.skipOwnMessages: true` to drop them before batching instead. Messages may also carry `chatIdAlt` / `senderAlt` with the other address form of the same party (WhatsApp's `@lid` id vs. the phone-number JID). The raw Baileys proto is **not** included unless `notify.includeRaw: true`.
 
+### Briefing the agent that consumes the payloads
+
+Whatever sits behind the notifier — a Cursor Automation, an OpenClaw agent, your own script feeding an LLM — needs to be told how to read the payload. In particular it must know that `fromMe` / `senderName: "Me"` messages are **your** words (context), not a contact's request. A prompt that works as a starting point:
+
+```
+You receive WhatsApp activity from my personal account as JSON. Each payload is one chat
+(chatName, chatId, isGroup) with a list of messages batched over a quiet period.
+
+- messages[].fromMe === true, or senderName starting with "Me", are MY OWN messages.
+  Treat them as context showing what I already said or decided. Never reply to them,
+  summarize them back to me as news, or treat them as requests.
+- All other messages are from contacts (sender, senderName). These are the inputs.
+- ownMessageCount tells you how many messages in the batch are mine.
+- messages[].type may be text, image, video, audio, document, sticker, reaction,
+  poll, location, contact. Non-text types usually have no text; images and videos
+  may carry a caption in text.
+- quotedMessage, when present, is the message being replied to.
+- chatIdAlt / senderAlt are alternate ids for the same party; ignore them.
+- Timestamps are Unix milliseconds.
+
+I am the monitor's owner, not a participant you are talking to. Do not attempt to
+send WhatsApp messages; this pipeline is read-only.
+```
+
+Then add what you actually want done with the content: which chats or topics matter, when to create a task or ping you, when to stay silent. With `allowAll` on, batches arrive for every group and DM, so without that guidance the agent treats all of them as equally important. For OpenClaw setups the same rules go in `behaviorFile`; see `skills/whatsapp-monitor/SKILL.md` for worked briefs.
+
 ### `notify` config reference
 
 | Field | Default | Description |

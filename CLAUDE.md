@@ -154,6 +154,10 @@ Error alerts cannot detect the service crashing (no process to send from). For c
 
 Tracks the Baileys **7.0.0 release-candidate line** (`^7.0.0-rc14`); no stable 7.0.0 exists yet. Node >= 20. WhatsApp increasingly addresses users by `<id>@lid`; the client resolves LIDs to phone-number JIDs via `remoteJidAlt` / `participantAlt` and `socket.signalRepository.lidMapping.getPNForLID`, and exposes the other form as `chatIdAlt` / `senderAlt` on `MonitorMessage`. `fromMe` is set on every message; in DMs, own messages are attributed to the linked account's JID rather than the contact, and every own message gets `senderName` `"Me"` / `"Me (<push name>)"` plus a top-level `ownMessageCount` on the payload so agents reading the batch as context can tell the user's words from a contact's. Group metadata is cached for 10 min (`cachedGroupMetadata` is wired into the socket).
 
+## Briefing downstream agents
+
+Any agent consuming batches must be told the payload contract, above all that `fromMe: true` / `senderName: "Me…"` messages are the owner's own words (context, never a request to act on), and that the pipeline is read-only. The README has a copy-pasteable prompt under "Briefing the agent that consumes the payloads"; the skill has the same rule baked into its behavior-brief examples (Example E is the webhook/Cursor variant). Keep the three in sync when the payload shape changes.
+
 ## Throttling
 
 Per-chat quiet-period flush: buffer inbound messages; flush one batched payload after `quietPeriodSec` of no new messages in that chat. Default 30s. `0` disables batching (one payload per message).
