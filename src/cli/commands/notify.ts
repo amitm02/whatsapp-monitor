@@ -48,7 +48,11 @@ notifyCommand
       info(`[info] behaviorFile:    ${notify.behaviorFile}`)
     } else if (notify.mode === 'command') {
       info(`[info] resolved target: sh -c "${notify.command}"`)
+    } else if (notify.mode === 'webhook') {
+      info(`[info] resolved target: POST ${notify.url}`)
+      info(`[info] headers:         ${Object.keys(notify.headers).join(', ') || '(none)'}`)
     }
+    info(`[info] rawMessage:      ${notify.includeRaw ? 'included' : 'stripped'}`)
 
     const json = JSON.stringify(payload)
     step(`generating synthetic payload (${payload.messageCount} message, ${Buffer.byteLength(json, 'utf-8')} bytes json)`)
@@ -60,7 +64,11 @@ notifyCommand
     })
 
     step(`appending to log: ${notify.logFile}`)
-    step(`spawning child and waiting (timeout: ${notify.timeoutSec === 0 ? 'disabled' : notify.timeoutSec + 's'})`)
+    step(
+      notify.mode === 'webhook'
+        ? `sending HTTP POST and waiting (timeout: ${notify.timeoutSec === 0 ? 'disabled' : notify.timeoutSec + 's'})`
+        : `spawning child and waiting (timeout: ${notify.timeoutSec === 0 ? 'disabled' : notify.timeoutSec + 's'})`
+    )
 
     const result = await dispatcher.dispatch(payload)
     if (!result) {
@@ -74,16 +82,21 @@ notifyCommand
     }
 
     if (result!.spawnError) {
-      fail(`child spawn failed: ${result!.spawnError}`)
+      fail(notify.mode === 'webhook' ? `request failed: ${result!.spawnError}` : `child spawn failed: ${result!.spawnError}`)
     }
 
     if (result!.timedOut) {
-      fail(`child timed out after ${result!.elapsedMs}ms (timeoutSec=${notify.timeoutSec})`)
+      fail(`${notify.mode === 'webhook' ? 'request' : 'child'} timed out after ${result!.elapsedMs}ms (timeoutSec=${notify.timeoutSec})`)
     }
 
-    const exitLabel = result!.signal ? `signal=${result!.signal}` : `code=${result!.exitCode}`
     const outcome = result!.exitCode === 0 ? 'ok' : 'fail'
-    console.log(`[${outcome}${outcome === 'ok' ? '  ' : ''}] child exited: ${exitLabel}, elapsed=${result!.elapsedMs}ms, stdin=${result!.bytesWritten} bytes`)
+    const tag = `[${outcome}${outcome === 'ok' ? '  ' : ''}]`
+    if (notify.mode === 'webhook') {
+      console.log(`${tag} webhook responded: http=${result!.httpStatus ?? '?'}, elapsed=${result!.elapsedMs}ms, body=${result!.bytesWritten} bytes`)
+    } else {
+      const exitLabel = result!.signal ? `signal=${result!.signal}` : `code=${result!.exitCode}`
+      console.log(`${tag} child exited: ${exitLabel}, elapsed=${result!.elapsedMs}ms, stdin=${result!.bytesWritten} bytes`)
+    }
 
     if (result!.stdoutPreview) {
       console.log(`[info] stdout: ${verbose ? result!.stdoutPreview : truncate(result!.stdoutPreview, 200)}`)
@@ -125,6 +138,7 @@ function syntheticPayload(): NotificationPayload {
         type: 'text',
         upsertType: 'notify',
         isGroup: true,
+        fromMe: false,
       },
     ],
   }

@@ -1,6 +1,6 @@
 # WhatsApp Monitor
 
-A read-only WhatsApp **monitoring service** using Baileys. Runs as a persistent listener and hands batched notifications to a configurable shell command (webhook, `openclaw agent`, log, etc.).
+A read-only WhatsApp **monitoring service** using Baileys 7. Runs as a persistent listener and hands batched notifications to a configurable notifier: an HTTP webhook (`kind: "webhook"`), an OpenClaw agent (`kind: "openclaw-agent"`), or any shell command (`command`).
 
 > This is **monitoring**, not a chat channel. It surfaces messages from an external WhatsApp account *into* another tool. It cannot send.
 >
@@ -12,12 +12,13 @@ A read-only WhatsApp **monitoring service** using Baileys. Runs as a persistent 
 - `src/config.ts` — Configuration management (`~/.whatsapp-monitor/config.json`)
 - `src/types.ts` — TypeScript interfaces
 - `src/notifier.ts` — Per-chat quiet-period buffering (pure; no Baileys dep)
-- `src/dispatcher.ts` — Spawns `notify.command`, writes JSON to stdin, appends to JSONL log
+- `src/dispatcher.ts` — Runs the configured notifier per batch: `kind: "webhook"` (fetch POST, `${VAR}` env expansion, no shell), `kind: "openclaw-agent"` (spawn, no shell), or `command` (`sh -c`, JSON on stdin). Strips `rawMessage` unless `includeRaw`. Appends every payload to the JSONL log.
 - `src/error-alerts.ts` — Operator error-alert pipeline. Fires throttled, per-kind alerts via `errorAlerts.command` when the service hits trouble (conflict, logged-out, extended disconnect, consecutive dispatch failures). Same shell-based contract as `notify.command`.
 - `src/lockfile.ts` — PID-file lock (`~/.whatsapp-monitor/run.lock`) with stale-PID detection. Prevents two `run` processes from fighting over the same WhatsApp Web slot.
 - `src/runtime-state.ts` — Live runtime snapshot at `~/.whatsapp-monitor/runtime-state.json`. `run` writes it; `status` reads it (rejecting entries whose PID is dead) to surface the live connection state.
 - `src/cli/commands/run.ts` — The `run` command (persistent listener). Acquires the PID lock, wires crash guards (uncaughtException/unhandledRejection), owns the error-alert triggers, and emits a 5-min heartbeat log.
 - `src/cli/commands/status.ts` — Readiness + live-state probe used by operators and CI.
+- `src/cli/commands/link.ts` — QR / pairing-code linking. After the scan WhatsApp closes the socket with status 515 (restart required); the client reconnects and `link` then waits for the server's pending-notification drain (`receivedPendingNotifications`) plus a 10s grace before exiting, because the phone shows "Logging in…" until the companion finishes its app-state sync. Baileys' `creds.registered` is NOT a usable signal here — the QR flow never sets it. A 401 during linking wipes the auth dir and shows a fresh QR (max 2 retries); a leftover `creds.json` with no session keys is reported as an incomplete pairing that needs `link --reset`.
 - `src/cli/commands/notify.ts` — The `notify test` command
 - `src/cli/commands/error-alerts.ts` — The `error-alerts test` command
 - `src/cli/` — Commander CLI implementation
@@ -25,10 +26,10 @@ A read-only WhatsApp **monitoring service** using Baileys. Runs as a persistent 
 
 ## Security Design
 
-1. **Read-only**: the client does NOT expose any Baileys send methods.
-2. **Allowlist filtering**: messages filtered at library level before reaching callers. `run` refuses to start with an empty allowlist.
-3. **Local config**: allowlist and `notify.command` stored in a user-owned file, not passed as parameters.
-4. `notify.command` runs with full shell access as the service user; docs call this out.
+1. **Read-only**: the client does NOT expose any Baileys send methods. It also never sends read receipts (no blue ticks on the phone) and sets `markOnlineOnConnect: false`, so the linked device never announces presence and the user's phone keeps getting WhatsApp notifications.
+2. **Allowlist filtering**: messages filtered at library level before reaching callers. `run` refuses to start with an empty allowlist unless `allowAll: true` is set explicitly (status/broadcast/newsletter JIDs are excluded even then). Either address form of a chat (phone JID or `@lid`) matches the allowlist.
+3. **Local config**: allowlist and notifier stored in a user-owned file (written with mode `0600`), not passed as parameters.
+4. `notify.command` runs with full shell access as the service user; docs call this out. Webhook mode uses no shell; secrets should be `${VAR}` references resolved from the service environment.
 
 ## CLI Commands
 
@@ -47,6 +48,7 @@ whatsapp-monitor link --reset
 whatsapp-monitor groups              # List groups with IDs
 whatsapp-monitor groups --json
 whatsapp-monitor config list|add <id>|remove <id>
+whatsapp-monitor config allow-all on|off   # Monitor every group and DM (explicit lists ignored while on)
 whatsapp-monitor reset [-y]          # Reset auth (requires re-linking)
 # Debugging / inspection:
 whatsapp-monitor messages [-f|-a|--json|--queued-only|--idle N|--timeout N]
@@ -62,7 +64,7 @@ npm run dev      # Watch mode
 
 ## Configuration
 
-Config stored at `~/.whatsapp-monitor/config.json`. Two mutually-exclusive notify modes:
+Config stored at `~/.whatsapp-monitor/config.json`. Top-level: `allowedGroups`, `allowedContacts`, `allowAll` (default false), `authDir`. Three mutually-exclusive notify modes (`kind: "openclaw-agent"`, `kind: "webhook"`, or `command`):
 
 ```json
 // Structured mode (preferred for OpenClaw)
@@ -78,13 +80,28 @@ Config stored at `~/.whatsapp-monitor/config.json`. Two mutually-exclusive notif
     "quietPeriodSec": 30,
     "timeoutSec": 120,
     "logFile": "~/.whatsapp-monitor/notifications.jsonl",
-    "maxBufferedPerChat": 50
+    "maxBufferedPerChat": 50,
+    "includeRaw": false,
+    "skipOwnMessages": false
   }
 }
 ```
 
 ```json
-// Command mode (webhooks, logs, anything else)
+// Webhook mode (HTTP POST, no shell; ${VAR} expanded from env at dispatch time)
+{
+  "notify": {
+    "kind": "webhook",
+    "url": "https://api2.cursor.sh/automations/webhook/<id>",
+    "headers": { "Authorization": "Bearer ${CURSOR_WEBHOOK_KEY}" },
+    "quietPeriodSec": 30,
+    "timeoutSec": 30
+  }
+}
+```
+
+```json
+// Command mode (logs, scripts, anything else)
 {
   "notify": {
     "command": "tee -a ~/whatsapp-digest.jsonl",
@@ -94,7 +111,7 @@ Config stored at `~/.whatsapp-monitor/config.json`. Two mutually-exclusive notif
 }
 ```
 
-Setting both `command` and `kind` is a config error. See `skills/whatsapp-monitor/SKILL.md` for the full onboarding and field reference.
+Setting both `command` and `kind` is a config error. `includeRaw` (default false) controls whether the Baileys proto rides along in `rawMessage`; `skipOwnMessages` (default false) drops `fromMe` messages before batching. See `skills/whatsapp-monitor/SKILL.md` for the full onboarding and field reference.
 
 ### Error alerts (operator notifications on service issues)
 
@@ -126,11 +143,16 @@ Error alerts cannot detect the service crashing (no process to send from). For c
 ### Notify contract
 
 - **Structured mode (`kind: "openclaw-agent"`)**: dispatcher calls `spawn('openclaw', ['agent', '--agent', ..., '--session-id', resolvedTemplate, '--message', brief+'\n\n---\n\n'+json])`. No shell, no quoting. `behaviorFile` read once per dispatch.
+- **Webhook mode (`kind: "webhook"`)**: `fetch(url, { method: 'POST', headers, body: json })` with `Content-Type: application/json` added unless set. `${VAR}` in `url`/header values is expanded from `process.env` at dispatch time; an unset variable fails the dispatch. 2xx → `exitCode 0`, otherwise `exitCode 1` (+ `httpStatus`), so the `dispatchFailures` error alert applies unchanged. `timeoutSec` aborts the request.
 - **Command mode (`command: "..."`)**: invoked via `sh -c` for every batched notification. JSON payload written to child **stdin**. Convenience env vars: `WAM_CHAT_ID`, `WAM_CHAT_NAME`, `WAM_IS_GROUP`, `WAM_MESSAGE_COUNT`, `WAM_FIRST_TS`, `WAM_LAST_TS`.
 - Each payload is always appended to `logFile` regardless of command outcome (durable record).
 - `timeoutSec` bounds each child: SIGTERM at timeout, SIGKILL 2s later.
 - Non-zero exits are logged but don't crash the service. Invocations are serialized per chat.
 - On shutdown (SIGINT/SIGTERM): in-flight children are SIGTERM'd, 5s drain window, then SIGKILL.
+
+## Baileys version and LID addressing
+
+Tracks the Baileys **7.0.0 release-candidate line** (`^7.0.0-rc14`); no stable 7.0.0 exists yet. Node >= 20. WhatsApp increasingly addresses users by `<id>@lid`; the client resolves LIDs to phone-number JIDs via `remoteJidAlt` / `participantAlt` and `socket.signalRepository.lidMapping.getPNForLID`, and exposes the other form as `chatIdAlt` / `senderAlt` on `MonitorMessage`. `fromMe` is set on every message; in DMs, own messages are attributed to the linked account's JID rather than the contact. Group metadata is cached for 10 min (`cachedGroupMetadata` is wired into the socket).
 
 ## Throttling
 
@@ -142,7 +164,9 @@ The service is a foreground process. Use `launchd` / `systemd` / `pm2` to keep i
 
 **Single-instance guard.** `run` takes an exclusive PID-file lock at `~/.whatsapp-monitor/run.lock` on startup. A second `run` with the same config dir refuses to start with a message pointing at the offending PID. Two concurrent instances would fight over the same WhatsApp Web slot and produce a status-440 loop. Stale locks from crashed processes are auto-detected (via `process.kill(pid, 0)`) and cleared.
 
-**Self-healing.** An activity watchdog forces a reconnect if no WhatsApp events arrive for 10 minutes while the socket claims to be connected (catches silent ws stalls). Exponential backoff (2s → 30s, jittered, clamped) retries forever — the service never gives up. `uncaughtException` / `unhandledRejection` are caught and logged without exiting.
+**Self-healing.** An activity watchdog forces a reconnect if no WhatsApp events arrive for 10 minutes while the socket claims to be connected (catches silent ws stalls). Exponential backoff (2s → 30s, jittered, clamped) retries forever — the service never gives up. `uncaughtException` / `unhandledRejection` are caught and logged without exiting. The reconnect timer is deliberately **not** `unref()`'d: once the socket is closed it is the only handle keeping the process alive, and unref'ing it made both `run` and `link` exit silently on the first disconnect.
+
+**macOS deployment.** The launchd recipe in the README runs `node <path>/whatsapp-monitor run` with `KeepAlive`, sets `PATH`/`HOME`, and carries webhook secrets as `EnvironmentVariables` so the config can reference them with `${VAR}`. `launchctl unload` + `load` is required after editing the plist (env is read at load).
 
 **Terminal states.** Status 440 (another linked device took over the slot) and `loggedOut` both stop reconnection. The client transitions to `conflict` / `logged_out`, the watchdog is stopped, and the service stays alive so `status` can report what's wrong — but no more reconnect attempts are made. Operator action required.
 

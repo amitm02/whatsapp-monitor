@@ -1,4 +1,4 @@
-import { readFile, writeFile, mkdir } from 'fs/promises'
+import { readFile, writeFile, mkdir, chmod } from 'fs/promises'
 import { existsSync } from 'fs'
 import { homedir } from 'os'
 import { join, dirname, isAbsolute } from 'path'
@@ -28,8 +28,12 @@ const DEFAULT_DISPATCH_FAILURES_AFTER = 5
 const DEFAULT_CONFIG: MonitorConfig = {
   allowedGroups: [],
   allowedContacts: [],
+  allowAll: false,
   authDir: DEFAULT_AUTH_DIR,
 }
+
+// config.json may hold webhook keys; keep it owner-only.
+const CONFIG_FILE_MODE = 0o600
 
 export class NotifyConfigError extends Error {}
 
@@ -53,12 +57,24 @@ function normalizeNotify(input: unknown): NotifyConfig | undefined {
     notify.command = raw.command
   }
   if (raw.kind !== undefined) {
-    if (raw.kind !== 'openclaw-agent') {
-      throw new NotifyConfigError(`notify.kind must be "openclaw-agent" (got ${JSON.stringify(raw.kind)})`)
+    if (raw.kind !== 'openclaw-agent' && raw.kind !== 'webhook') {
+      throw new NotifyConfigError(
+        `notify.kind must be "openclaw-agent" or "webhook" (got ${JSON.stringify(raw.kind)})`
+      )
     }
     notify.kind = raw.kind
   }
   if (typeof raw.agent === 'string' && raw.agent.trim() !== '') notify.agent = raw.agent
+  if (typeof raw.url === 'string' && raw.url.trim() !== '') notify.url = raw.url.trim()
+  if (raw.headers && typeof raw.headers === 'object' && !Array.isArray(raw.headers)) {
+    const headers: Record<string, string> = {}
+    for (const [k, v] of Object.entries(raw.headers as Record<string, unknown>)) {
+      if (k.trim() !== '' && typeof v === 'string') headers[k] = v
+    }
+    if (Object.keys(headers).length > 0) notify.headers = headers
+  }
+  if (typeof raw.includeRaw === 'boolean') notify.includeRaw = raw.includeRaw
+  if (typeof raw.skipOwnMessages === 'boolean') notify.skipOwnMessages = raw.skipOwnMessages
   if (typeof raw.sessionIdTemplate === 'string' && raw.sessionIdTemplate.trim() !== '') {
     notify.sessionIdTemplate = raw.sessionIdTemplate
   }
@@ -86,6 +102,14 @@ function normalizeNotify(input: unknown): NotifyConfig | undefined {
   if (notify.kind === 'openclaw-agent' && !notify.agent) {
     throw new NotifyConfigError('notify.kind = "openclaw-agent" requires notify.agent (the OpenClaw agent id)')
   }
+  if (notify.kind === 'webhook') {
+    if (!notify.url) {
+      throw new NotifyConfigError('notify.kind = "webhook" requires notify.url (the POST target)')
+    }
+    if (!/^(https?:\/\/|\$\{)/i.test(notify.url)) {
+      throw new NotifyConfigError(`notify.url must start with http:// or https:// (got ${JSON.stringify(notify.url)})`)
+    }
+  }
 
   return Object.keys(notify).length > 0 ? notify : undefined
 }
@@ -96,6 +120,8 @@ export function resolveNotify(notify: NotifyConfig | undefined): ResolvedNotify 
     timeoutSec: notify?.timeoutSec ?? DEFAULT_TIMEOUT_SEC,
     logFile: resolvePath(notify?.logFile ?? DEFAULT_NOTIFY_LOG, CONFIG_DIR),
     maxBufferedPerChat: notify?.maxBufferedPerChat ?? DEFAULT_MAX_BUFFERED_PER_CHAT,
+    includeRaw: notify?.includeRaw ?? false,
+    skipOwnMessages: notify?.skipOwnMessages ?? false,
   }
 
   if (notify?.kind === 'openclaw-agent') {
@@ -106,6 +132,10 @@ export function resolveNotify(notify: NotifyConfig | undefined): ResolvedNotify 
       sessionIdTemplate: notify.sessionIdTemplate ?? DEFAULT_SESSION_ID_TEMPLATE,
       behaviorFile: resolvePath(notify.behaviorFile ?? DEFAULT_BEHAVIOR_FILE, CONFIG_DIR),
     }
+  }
+
+  if (notify?.kind === 'webhook') {
+    return { ...base, mode: 'webhook', url: notify.url!, headers: notify.headers ?? {} }
   }
 
   if (notify?.command) {
@@ -207,6 +237,7 @@ export async function loadConfig(): Promise<MonitorConfig> {
   return {
     allowedGroups: parsed.allowedGroups ?? [],
     allowedContacts: parsed.allowedContacts ?? [],
+    allowAll: parsed.allowAll === true,
     authDir: parsed.authDir ?? DEFAULT_AUTH_DIR,
     notify: normalizeNotify(parsed.notify),
     errorAlerts: normalizeErrorAlerts(parsed.errorAlerts),
@@ -215,7 +246,17 @@ export async function loadConfig(): Promise<MonitorConfig> {
 
 export async function saveConfig(config: MonitorConfig): Promise<void> {
   await mkdir(dirname(CONFIG_FILE), { recursive: true })
-  await writeFile(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8')
+  await writeFile(CONFIG_FILE, JSON.stringify(config, null, 2), { encoding: 'utf-8', mode: CONFIG_FILE_MODE })
+  // `mode` only applies on create; tighten pre-existing files too.
+  await chmod(CONFIG_FILE, CONFIG_FILE_MODE).catch(() => {
+    // best-effort on platforms without POSIX modes
+  })
+}
+
+export async function setAllowAll(enabled: boolean): Promise<void> {
+  const config = await loadConfig()
+  config.allowAll = enabled
+  await saveConfig(config)
 }
 
 export async function addToAllowlist(id: string): Promise<void> {
@@ -251,7 +292,24 @@ export async function removeFromAllowlist(id: string): Promise<void> {
   await saveConfig(config)
 }
 
+/**
+ * Non-conversation traffic that "monitor everything" should still skip:
+ * status updates, broadcast lists, and channels/newsletters.
+ */
+function isNoiseJid(jid: string): boolean {
+  return jid.endsWith('@broadcast') || jid.endsWith('@newsletter')
+}
+
+/** True when `run` has something to monitor: allow-all, or a non-empty allowlist. */
+export function hasAllowlist(config: MonitorConfig): boolean {
+  return config.allowAll === true || config.allowedGroups.length > 0 || config.allowedContacts.length > 0
+}
+
 export function isAllowed(chatId: string, config: MonitorConfig): boolean {
+  if (config.allowAll === true) {
+    return !isNoiseJid(chatId)
+  }
+
   // If both allowlists are empty, nothing is allowed (secure default)
   if (config.allowedGroups.length === 0 && config.allowedContacts.length === 0) {
     return false

@@ -6,6 +6,9 @@ import makeWASocket, {
   BufferJSON,
   WASocket,
   proto,
+  jidNormalizedUser,
+  type GroupMetadata as BaileysGroupMetadata,
+  type AuthenticationCreds,
 } from '@whiskeysockets/baileys'
 import pino from 'pino'
 import { mkdir, open, rename, rm, chmod } from 'fs/promises'
@@ -120,6 +123,23 @@ async function writeCredsAtomically(authDir: string, creds: unknown): Promise<vo
   }
 }
 
+const GROUP_META_TTL_MS = 10 * 60 * 1000
+
+/** Best-effort JID normalization (strips device suffix); falls back to the input. */
+function normalizeJid(jid: string): string {
+  try {
+    return jidNormalizedUser(jid) || jid
+  } catch {
+    return jid
+  }
+}
+
+/** A user/chat address plus, when WhatsApp exposed one, its alternate form (LID <-> phone number). */
+interface ResolvedAddress {
+  primary: string
+  alt?: string
+}
+
 function formatErr(err: unknown): string {
   if (!err) return String(err)
   if (typeof err === 'string') return err
@@ -203,7 +223,13 @@ export class WhatsAppMonitor {
   private readyCallbacks: ReadyCallback[] = []
   private activityCallbacks: ActivityCallback[] = []
   private connectionState: ConnectionState = 'disconnected'
+  private creds: AuthenticationCreds | null = null
+  private pendingNotificationsDrained = false
   private contacts: Map<string, ContactInfo> = new Map()
+  // Group metadata cache: chat names are looked up per message, and Baileys
+  // v7 also consults this via `cachedGroupMetadata` to avoid redundant
+  // round-trips. Entries expire so renamed groups are picked up eventually.
+  private groupMetaCache: Map<string, { at: number; value: BaileysGroupMetadata }> = new Map()
   private verbose: boolean = false
   private skipAllowlist: boolean = false
   private syncResolvers: Array<() => void> = []
@@ -252,6 +278,20 @@ export class WhatsAppMonitor {
 
   getReconnectAttempts(): number {
     return this.reconnectAttempts
+  }
+
+  /**
+   * True once WhatsApp confirmed this device via the pairing-code flow.
+   * NOTE: the QR flow never sets this flag in Baileys; use
+   * `hasDrainedPendingNotifications()` as the "handshake finished" signal.
+   */
+  isRegistered(): boolean {
+    return this.creds?.registered === true
+  }
+
+  /** True once the server's offline-notification backlog was handled on this connection. */
+  hasDrainedPendingNotifications(): boolean {
+    return this.pendingNotificationsDrained
   }
 
   private shouldFilter(chatId: string): boolean {
@@ -389,7 +429,10 @@ export class WhatsAppMonitor {
         this.scheduleReconnect(this.computeBackoff())
       })
     }, delayMs)
-    if (this.reconnectTimer.unref) this.reconnectTimer.unref()
+    // Deliberately NOT unref'd: once the socket is closed this timer is the
+    // only handle keeping the process alive. With unref, `run` and `link`
+    // silently exited on the first disconnect (e.g. the 515 restart that
+    // WhatsApp sends right after a QR scan) instead of reconnecting.
   }
 
   async connect(): Promise<void> {
@@ -399,6 +442,7 @@ export class WhatsAppMonitor {
     this.maybeRestoreCredsFromBackup(this.config.authDir)
 
     const { state } = await useMultiFileAuthState(this.config.authDir)
+    this.creds = state.creds
     const { version } = await fetchLatestBaileysVersion()
     this.log(`connect: using Baileys version ${version.join('.')}`)
 
@@ -411,12 +455,12 @@ export class WhatsAppMonitor {
         keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' })),
       },
       browser: [this.browserName, 'Chrome', '120.0.0'],
-      printQRInTerminal: false,
       logger: pino({ level: this.verbose ? 'debug' : 'silent' }),
       generateHighQualityLinkPreview: false,
       syncFullHistory: false,
       markOnlineOnConnect: false,
       shouldSyncHistoryMessage: () => true,
+      cachedGroupMetadata: async (jid) => this.groupMetaCache.get(jid)?.value,
     })
 
     // Add WebSocket error handler to prevent crashes
@@ -439,7 +483,17 @@ export class WhatsAppMonitor {
 
     this.socket.ev.on('connection.update', (update) => {
       this.emitRawEvent('connection.update', update)
-      const { connection, lastDisconnect, qr, isOnline } = update
+      const { connection, lastDisconnect, qr, isOnline, receivedPendingNotifications } = update
+
+      // Baileys sets this once the server's offline-notification backlog is
+      // handled; it then runs the app-state resync the phone waits on after
+      // a fresh pairing. `link` uses it to know when it's safe to exit.
+      if (receivedPendingNotifications === true) {
+        this.log('connection.update: pending notifications drained')
+        this.pendingNotificationsDrained = true
+      } else if (receivedPendingNotifications === false) {
+        this.pendingNotificationsDrained = false
+      }
 
       if (qr) {
         this.qrCallbacks.forEach((cb) => cb(qr))
@@ -544,12 +598,20 @@ export class WhatsAppMonitor {
       this.emitActivity()
 
       for (const msg of messages) {
-        const chatId = msg.key.remoteJid
-        const messageId = msg.key.id
-        if (!chatId || !messageId) continue
+        const key = msg.key
+        const rawChatId = key?.remoteJid
+        const messageId = key?.id
+        if (!key || !rawChatId || !messageId) continue
+
+        // WhatsApp increasingly addresses users by LID (`<id>@lid`). Resolve
+        // to the phone-number JID when the mapping is known so allowlists
+        // written as `<num>@s.whatsapp.net` keep matching; keep the other
+        // form around so either can be allowlisted.
+        const chat = await this.resolveAddress(rawChatId, key.remoteJidAlt)
+        const chatId = chat.primary
 
         // Update contact pushName from incoming messages
-        const senderId = msg.key.participant || chatId
+        const senderId = key.participant || chatId
         if (msg.pushName && senderId.endsWith('@s.whatsapp.net')) {
           const existing = this.contacts.get(senderId)
           if (existing) {
@@ -559,8 +621,9 @@ export class WhatsAppMonitor {
           }
         }
 
-        // Filter based on allowlist (unless skipAllowlist is set)
-        if (this.shouldFilter(chatId)) continue
+        // Filter based on allowlist (unless skipAllowlist is set). Either
+        // address form of the chat may be the one the user allowlisted.
+        if (this.shouldFilter(chatId) && (!chat.alt || this.shouldFilter(chat.alt))) continue
 
         // Dedupe check: skip if we've seen this message recently
         // (placed after allowlist to avoid caching messages we don't care about)
@@ -571,7 +634,7 @@ export class WhatsAppMonitor {
         }
 
         const upsertType = type === 'notify' || type === 'append' ? type : 'unknown'
-        const monitorMsg = await this.parseMessage(msg, upsertType)
+        const monitorMsg = await this.parseMessage(msg, upsertType, chat)
         if (monitorMsg) {
           this.messageCallbacks.forEach((cb) => cb(monitorMsg))
         }
@@ -720,7 +783,7 @@ export class WhatsAppMonitor {
         chats,
         contacts,
         messages,
-        syncType,
+        syncType: syncType ?? undefined,
         progress,
         isLatest,
       }
@@ -976,24 +1039,83 @@ export class WhatsAppMonitor {
     this.connectionCallbacks.forEach((cb) => cb(state))
   }
 
-  private async parseMessage(msg: proto.IWebMessageInfo, upsertType: 'notify' | 'append' | 'unknown' = 'unknown'): Promise<MonitorMessage | null> {
-    const chatId = msg.key.remoteJid
-    if (!chatId) return null
+  /**
+   * Prefer the phone-number form of a user address. Baileys v7 supplies the
+   * other form as `remoteJidAlt` / `participantAlt` when it knows it, and
+   * keeps a LID<->PN store we can consult otherwise. Groups and broadcast
+   * JIDs pass through untouched.
+   */
+  private async resolveAddress(jid: string, alt?: string | null): Promise<ResolvedAddress> {
+    const primary = normalizeJid(jid)
+    const altNorm = alt ? normalizeJid(alt) : undefined
+    if (!primary.endsWith('@lid')) {
+      return { primary, alt: altNorm && altNorm !== primary ? altNorm : undefined }
+    }
+    if (altNorm && altNorm.endsWith('@s.whatsapp.net')) {
+      return { primary: altNorm, alt: primary }
+    }
+    try {
+      const pn = await this.socket?.signalRepository?.lidMapping?.getPNForLID(primary)
+      if (pn) return { primary: normalizeJid(pn), alt: primary }
+    } catch {
+      // mapping store unavailable or lookup failed — fall through
+    }
+    return { primary }
+  }
 
+  private async getGroupMetadataCached(jid: string): Promise<BaileysGroupMetadata | undefined> {
+    const cached = this.groupMetaCache.get(jid)
+    if (cached && Date.now() - cached.at < GROUP_META_TTL_MS) return cached.value
+    if (!this.socket) return cached?.value
+    try {
+      const value = await this.socket.groupMetadata(jid)
+      this.groupMetaCache.set(jid, { at: Date.now(), value })
+      return value
+    } catch {
+      // Keep serving a stale entry rather than nothing.
+      return cached?.value
+    }
+  }
+
+  private async parseMessage(
+    msg: proto.IWebMessageInfo,
+    upsertType: 'notify' | 'append' | 'unknown' = 'unknown',
+    resolvedChat?: ResolvedAddress
+  ): Promise<MonitorMessage | null> {
+    const key = msg.key as (proto.IMessageKey & { remoteJidAlt?: string; participantAlt?: string }) | null | undefined
+    const rawChatId = key?.remoteJid
+    if (!key || !rawChatId) return null
+
+    const chat = resolvedChat ?? (await this.resolveAddress(rawChatId, key.remoteJidAlt))
+    const chatId = chat.primary
     const isGroup = chatId.endsWith('@g.us')
-    const sender = isGroup ? msg.key.participant || '' : chatId
+    const fromMe = Boolean(key.fromMe)
+    // In a DM the chat id is the *other* party, so a message we sent must
+    // not be attributed to them. Use our own (normalized) JID instead.
+    const ownJid = this.socket?.user?.id ? normalizeJid(this.socket.user.id) : ''
+    let sender: string
+    let senderAlt: string | undefined
+    if (isGroup) {
+      if (key.participant) {
+        const p = await this.resolveAddress(key.participant, key.participantAlt)
+        sender = p.primary
+        senderAlt = p.alt
+      } else {
+        sender = fromMe ? ownJid : ''
+      }
+    } else if (fromMe) {
+      sender = ownJid || 'me'
+    } else {
+      sender = chatId
+      senderAlt = chat.alt
+    }
     const timestamp = Number(msg.messageTimestamp) * 1000
 
     const { text, type } = this.extractMessageContent(msg.message)
 
     let chatName: string | undefined
-    if (isGroup && this.socket) {
-      try {
-        const metadata = await this.socket.groupMetadata(chatId)
-        chatName = metadata.subject
-      } catch {
-        // Ignore errors fetching group metadata
-      }
+    if (isGroup) {
+      chatName = (await this.getGroupMetadataCached(chatId))?.subject
     }
 
     let quotedMessage: MonitorMessage['quotedMessage']
@@ -1008,7 +1130,7 @@ export class WhatsAppMonitor {
     }
 
     return {
-      id: msg.key.id || '',
+      id: key.id || '',
       chatId,
       chatName,
       sender,
@@ -1018,6 +1140,9 @@ export class WhatsAppMonitor {
       type,
       upsertType,
       isGroup,
+      fromMe,
+      chatIdAlt: chat.alt,
+      senderAlt,
       quotedMessage,
       rawMessage: msg,
     }

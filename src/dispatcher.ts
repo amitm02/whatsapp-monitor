@@ -26,6 +26,8 @@ export interface DispatchResult {
   stderrPreview: string
   timedOut: boolean
   spawnError: string | null
+  /** webhook mode only: HTTP status of the response, or null if no response arrived. */
+  httpStatus: number | null
   logAppended: boolean
   logError: string | null
 }
@@ -97,7 +99,8 @@ export class Dispatcher {
   }
 
   private async runOne(payload: NotificationPayload): Promise<DispatchResult> {
-    const json = JSON.stringify(payload)
+    const outbound = this.opts.notify.includeRaw ? payload : stripRawMessages(payload)
+    const json = JSON.stringify(outbound)
     const logResult = await this.appendLog(json)
     const result: DispatchResult = {
       mode: this.opts.notify.mode,
@@ -110,11 +113,16 @@ export class Dispatcher {
       stderrPreview: '',
       timedOut: false,
       spawnError: null,
+      httpStatus: null,
       logAppended: logResult.ok,
       logError: logResult.error,
     }
 
     if (this.opts.notify.mode === 'disabled') return result
+
+    if (this.opts.notify.mode === 'webhook') {
+      return this.execWebhook({ json, result })
+    }
 
     if (this.opts.notify.mode === 'openclaw-agent') {
       const argv = await this.buildOpenClawArgv(payload, json)
@@ -155,6 +163,63 @@ export class Dispatcher {
       args: ['agent', '--agent', agent, '--session-id', sessionId, '--message', message],
       stdin: '',
     }
+  }
+
+  /**
+   * Webhook mode: POST the JSON payload with `fetch`. No shell involved.
+   * `${VAR}` in the URL and header values is expanded from the environment
+   * at dispatch time so secrets can live in the service manager's env
+   * rather than in config.json. Maps onto the same DispatchResult shape as
+   * the child-process modes: exitCode 0 on 2xx, 1 otherwise, so the
+   * dispatch-failure error alert works unchanged.
+   */
+  private async execWebhook(params: { json: string; result: DispatchResult }): Promise<DispatchResult> {
+    const { json, result } = params
+    if (this.opts.notify.mode !== 'webhook') return result
+    const timeoutSec = this.opts.notify.timeoutSec
+    const start = Date.now()
+
+    let url: string
+    const headers: Record<string, string> = {}
+    try {
+      url = expandEnv(this.opts.notify.url)
+      for (const [k, v] of Object.entries(this.opts.notify.headers)) {
+        headers[k] = expandEnv(v)
+      }
+    } catch (err) {
+      result.spawnError = formatError(err)
+      result.elapsedMs = Date.now() - start
+      return result
+    }
+    if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+      headers['Content-Type'] = 'application/json'
+    }
+
+    const body = Buffer.from(json, 'utf-8')
+    result.bytesWritten = body.length
+    const controller = new AbortController()
+    const timer = timeoutSec > 0 ? setTimeout(() => controller.abort(), timeoutSec * 1000) : null
+
+    try {
+      const res = await fetch(url, { method: 'POST', headers, body, signal: controller.signal })
+      const text = await res.text().catch(() => '')
+      result.httpStatus = res.status
+      result.exitCode = res.ok ? 0 : 1
+      result.stdoutPreview = previewText(text)
+      if (!res.ok) {
+        result.stderrPreview = previewText(`HTTP ${res.status} ${res.statusText}: ${text}`)
+      }
+    } catch (err) {
+      if (controller.signal.aborted) {
+        result.timedOut = true
+      } else {
+        result.spawnError = formatError(err)
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+      result.elapsedMs = Date.now() - start
+    }
+    return result
   }
 
   private async appendLog(line: string): Promise<{ ok: boolean; error: string | null }> {
@@ -269,9 +334,36 @@ export class Dispatcher {
 }
 
 function previewBuffer(chunks: Buffer[], max = 200): string {
-  const text = Buffer.concat(chunks).toString('utf-8').trim()
+  return previewText(Buffer.concat(chunks).toString('utf-8'), max)
+}
+
+function previewText(raw: string, max = 200): string {
+  const text = raw.trim()
   if (text.length <= max) return text
   return text.slice(0, max) + '…'
+}
+
+/** Drop the bulky Baileys proto from each message before it leaves the process. */
+function stripRawMessages(payload: NotificationPayload): NotificationPayload {
+  return {
+    ...payload,
+    messages: payload.messages.map((m) => {
+      const copy = { ...m }
+      delete copy.rawMessage
+      return copy
+    }),
+  }
+}
+
+/** Expand `${VAR}` references from process.env. Throws on an unset variable. */
+function expandEnv(input: string): string {
+  return input.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name: string) => {
+    const value = process.env[name]
+    if (value === undefined) {
+      throw new Error(`environment variable ${name} is not set (referenced in notify webhook config)`)
+    }
+    return value
+  })
 }
 
 function renderTemplate(template: string, payload: NotificationPayload): string {
@@ -302,4 +394,4 @@ function formatError(err: unknown): string {
   return String(err)
 }
 
-export { renderTemplate }
+export { renderTemplate, stripRawMessages, expandEnv }

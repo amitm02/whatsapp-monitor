@@ -3,7 +3,7 @@ import { join } from 'path'
 import { createClient } from '../utils.js'
 import { Notifier } from '../../notifier.js'
 import { Dispatcher, type DispatchResult } from '../../dispatcher.js'
-import { resolveNotify, resolveErrorAlerts, getConfigDir, hasExistingAuth } from '../../config.js'
+import { resolveNotify, resolveErrorAlerts, getConfigDir, hasExistingAuth, hasAllowlist } from '../../config.js'
 import { acquireLock } from '../../lockfile.js'
 import { writeRuntimeState, clearRuntimeState } from '../../runtime-state.js'
 import { ErrorAlerter, defaultErrorAlertStatePath } from '../../error-alerts.js'
@@ -32,8 +32,11 @@ export const runCommand = new Command('run')
 
     const { client, config } = await createClient({ verbose })
 
-    if (config.allowedGroups.length === 0 && config.allowedContacts.length === 0) {
-      console.error('No chats in allowlist. Add chats using: whatsapp-monitor config add <id>')
+    if (!hasAllowlist(config)) {
+      console.error(
+        'No chats in allowlist. Add chats using: whatsapp-monitor config add <id>\n' +
+          'Or monitor every group and DM with: whatsapp-monitor config allow-all on'
+      )
       process.exit(1)
     }
 
@@ -94,8 +97,16 @@ export const runCommand = new Command('run')
             timeoutSec: baseResolved.timeoutSec,
             logFile: baseResolved.logFile,
             maxBufferedPerChat: baseResolved.maxBufferedPerChat,
+            includeRaw: baseResolved.includeRaw,
+            skipOwnMessages: baseResolved.skipOwnMessages,
           }
         : baseResolved
+
+    logInfo(
+      config.allowAll
+        ? 'allowlist: ALL groups and DMs (allowAll=true; status/broadcast/newsletter traffic excluded)'
+        : `allowlist: ${config.allowedGroups.length} group(s), ${config.allowedContacts.length} contact(s)`
+    )
 
     if (notifyResolved.mode === 'disabled') {
       logInfo(
@@ -106,10 +117,15 @@ export const runCommand = new Command('run')
     } else if (notifyResolved.mode === 'openclaw-agent') {
       logInfo(`notify mode: openclaw-agent (agent=${notifyResolved.agent}, sessionIdTemplate=${notifyResolved.sessionIdTemplate})`)
       logInfo(`behaviorFile: ${notifyResolved.behaviorFile}`)
+    } else if (notifyResolved.mode === 'webhook') {
+      logInfo(`notify mode: webhook (POST ${notifyResolved.url}, ${Object.keys(notifyResolved.headers).length} header(s))`)
     } else {
       logInfo(`notify mode: command (${notifyResolved.command})`)
     }
     logInfo(`notify log: ${notifyResolved.logFile}`)
+    logInfo(
+      `payload: rawMessage ${notifyResolved.includeRaw ? 'included' : 'stripped'}; own messages ${notifyResolved.skipOwnMessages ? 'skipped' : 'included'}`
+    )
     logInfo(`quiet period: ${notifyResolved.quietPeriodSec}s (per chat)`)
     logInfo(`notify timeout: ${notifyResolved.timeoutSec === 0 ? 'disabled' : notifyResolved.timeoutSec + 's'}`)
 
@@ -253,7 +269,11 @@ export const runCommand = new Command('run')
     })
 
     client.onMessage((msg) => {
-      logDebug(`message ${msg.id} in ${msg.chatId}`)
+      if (msg.fromMe && notifyResolved.skipOwnMessages) {
+        logDebug(`skipping own message ${msg.id} in ${msg.chatId} (skipOwnMessages)`)
+        return
+      }
+      logDebug(`message ${msg.id} in ${msg.chatId}${msg.fromMe ? ' (fromMe)' : ''}`)
       notifier.push(msg)
     })
 
@@ -373,6 +393,10 @@ function logFlushResult(log: (msg: string) => void, result: DispatchResult): voi
   }
   if (result.timedOut) {
     log(`notify timed out elapsed=${result.elapsedMs}ms`)
+    return
+  }
+  if (result.mode === 'webhook') {
+    log(`notify webhook http=${result.httpStatus ?? '?'} elapsed=${result.elapsedMs}ms bytes=${result.bytesWritten}`)
     return
   }
   const exitLabel = result.signal ? `signal=${result.signal}` : `exit=${result.exitCode ?? '?'}`

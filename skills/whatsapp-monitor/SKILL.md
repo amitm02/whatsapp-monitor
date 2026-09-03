@@ -8,7 +8,7 @@ allowed-tools: Bash(whatsapp-monitor *), Bash(openclaw agent *), Bash(cat *), Ba
 
 > **Requires the npm package `whatsapp-monitor`, latest version.** Step 0 confirms it's installed and up to date. The skill assumes features that have been added in recent releases (structured `notify.kind`, `notify.timeoutSec`, clean shutdown, explicit `notify test` output) — install or upgrade first if anything is missing.
 
-Read-only monitoring of the user's WhatsApp. Incoming messages from allowlisted chats are batched and handed to a configured notifier — either a structured `notify.kind: "openclaw-agent"` (first-class OpenClaw integration, no shell quoting) or a user-defined `notify.command` (arbitrary shell). This skill has everything needed to onboard a user and operate the service; you should not need to read other files.
+Read-only monitoring of the user's WhatsApp. Incoming messages from allowlisted chats are batched and handed to a configured notifier — a structured `notify.kind: "openclaw-agent"` (first-class OpenClaw integration, no shell quoting), a structured `notify.kind: "webhook"` (HTTP POST, no shell), or a user-defined `notify.command` (arbitrary shell). This skill has everything needed to onboard a user and operate the service; you should not need to read other files.
 
 > **For OpenClaw agents**: this is **not** the same as `@openclaw/whatsapp`.
 >
@@ -106,6 +106,8 @@ If this lists groups, linking succeeded.
 
 **Critical rule: monitoring is deliberate. Do NOT suggest "monitor all groups" as a convenience.** Every allowlisted chat is a conscious choice the user named. Surfacing unrelated chats spams the agent and defeats the point of the tool.
 
+If the user *explicitly* asks to monitor everything, `whatsapp-monitor config allow-all on` exists (status updates, broadcast lists and channels are still excluded). Confirm they understand every group and DM will reach the notifier, and that the explicit lists are ignored while it's on. `config allow-all off` reverts.
+
 List the groups and present them to the user:
 
 ```bash
@@ -193,9 +195,10 @@ If the user is *not* using OpenClaw and plans to wire the notifier into a webhoo
 | Mode | Selected by | What the daemon does with each batched payload | Use for |
 |---|---|---|---|
 | **Structured** | `notify.kind: "openclaw-agent"` | Calls `spawn("openclaw", ["agent", "--agent", …, "--session-id", …, "--message", brief + "\n\n---\n\n" + payloadJson])` directly. No shell. No quoting. `behaviorFile` is read fresh each call. | The OpenClaw setup this skill is built around. Also the only mode that gives you `timeoutSec` without writing shell yourself. |
-| **Command** | `notify.command: "<shell string>"` | Runs `sh -c "<your command>"`, writes the JSON payload to the child's stdin, exposes a few `WAM_*` env vars. Whatever the command does with the payload is your business. | Webhooks, logs, custom scripts, or OpenClaw with flags the structured mode doesn't expose (e.g. `--deliver`). |
+| **Webhook** | `notify.kind: "webhook"` | HTTP `POST`s the JSON payload to `notify.url` with `notify.headers`. No shell. `${VAR}` in the URL and header values is expanded from the service's environment at dispatch time, so secrets can stay out of the config file. 2xx = success; anything else counts as a dispatch failure. | Cursor Automations, n8n, Zapier, any HTTP endpoint. |
+| **Command** | `notify.command: "<shell string>"` | Runs `sh -c "<your command>"`, writes the JSON payload to the child's stdin, exposes a few `WAM_*` env vars. Whatever the command does with the payload is your business. | Logs, custom scripts, or OpenClaw with flags the structured mode doesn't expose (e.g. `--deliver`). |
 
-**Today `kind` has exactly one legal value: `"openclaw-agent"`.** Any other value is rejected at config load. The field exists so new structured integrations (e.g. `"kind": "webhook"` in some future version) can be added without breaking anyone's config. If you're not setting up OpenClaw, use `notify.command`.
+`kind` accepts exactly `"openclaw-agent"` or `"webhook"`; anything else is rejected at config load. If none of the structured modes fit, use `notify.command`.
 
 #### Write the config (structured mode)
 
@@ -234,6 +237,27 @@ Field-by-field:
 - **`behaviorFile`** — path to a markdown file (defaults to `~/.whatsapp-monitor/behavior.md`). The daemon reads it on every dispatch and prepends its contents + a `---` separator to the JSON payload before handing it to `openclaw agent --message`. Edits take effect on the very next batch; there's no priming state or cache.
 - **`quietPeriodSec`** — per-chat batching window (covered in Step 5). Default 30. `0` disables batching.
 - **`timeoutSec`** — hard cap on how long `openclaw agent` can run per call. Default 120. After the timeout: SIGTERM, 2s grace, SIGKILL. `0` disables the timeout (not recommended).
+
+#### Write the config (webhook mode — alternative)
+
+For an HTTP endpoint (e.g. a Cursor Automation with a "When a webhook fires" trigger):
+
+```json
+{
+  "notify": {
+    "kind": "webhook",
+    "url": "https://api2.cursor.sh/automations/webhook/<id>",
+    "headers": { "Authorization": "Bearer ${CURSOR_WEBHOOK_KEY}" },
+    "quietPeriodSec": 30,
+    "timeoutSec": 30
+  }
+}
+```
+
+- **`url`** — required. The POST target. May reference `${VAR}`.
+- **`headers`** — optional map of extra headers. Values may reference `${VAR}`. `Content-Type: application/json` is added automatically unless you set one.
+- Put the key in the service manager's environment (launchd `EnvironmentVariables`, systemd `Environment=`) and reference it with `${...}` rather than pasting it into the config. If it's missing at dispatch time the dispatch fails loudly (visible in `notify test` and the service log).
+- The body is the standard notification payload (see Reference). `rawMessage` is stripped unless `includeRaw: true`.
 
 #### Write the config (command mode — alternative)
 
@@ -445,7 +469,7 @@ whatsapp-monitor run [-v] [--no-notify]
 | `-v, --verbose` | Log each message as it arrives |
 | `--no-notify` | Skip the notifier (both `notify.command` and `notify.kind` are bypassed); still write to the JSONL log |
 
-Refuses to start if the allowlist is empty. Handles SIGINT/SIGTERM with a clean flush.
+Refuses to start if the allowlist is empty and `allowAll` is off. Handles SIGINT/SIGTERM with a clean flush.
 
 ### `notify test`
 
@@ -453,7 +477,7 @@ Refuses to start if the allowlist is empty. Handles SIGINT/SIGTERM with a clean 
 whatsapp-monitor notify test
 ```
 
-Fires one synthetic payload through the configured notifier (`notify.command` or `notify.kind`). Use to verify wiring.
+Fires one synthetic payload through the configured notifier (`notify.command` or `notify.kind`). Use to verify wiring. In webhook mode it reports the HTTP status and response body preview.
 
 ### Other commands
 
@@ -466,8 +490,9 @@ Fires one synthetic payload through the configured notifier (`notify.command` or
 | `whatsapp-monitor config list` | Show current allowlist and notify config |
 | `whatsapp-monitor config add <id>` | Add group (`<num>@g.us`) or contact (`<num>@s.whatsapp.net`) |
 | `whatsapp-monitor config remove <id>` | Remove from allowlist |
+| `whatsapp-monitor config allow-all on\|off` | Monitor every group and DM (explicit lists ignored while on). Restart `run` to apply. |
 | `whatsapp-monitor reset [-y]` | Reset auth state (requires re-linking) |
-| `whatsapp-monitor messages [-a] [-f] [--json]` | **Debugging only** — one-shot fetch of queued messages |
+| `whatsapp-monitor messages [-a] [-f] [--json]` | **Debugging only** — one-shot fetch of queued messages. Prints both address forms (`phone-JID / <id>@lid`) when WhatsApp exposes them, so you can allowlist the right one. |
 | `whatsapp-monitor events` | **Debugging only** — stream raw Baileys events |
 
 **Do not use `messages` or `events` for ongoing monitoring.** WhatsApp drops messages during reconnects, so one-shot polling misses messages. Always use `run` under a process manager.
@@ -512,8 +537,13 @@ Setting both `command` and `kind` is a config error — the loader rejects it wi
 
 | Field | Default | Description |
 |---|---|---|
-| `notify.kind` | _(none)_ | Structured mode selector. Only `"openclaw-agent"` is supported today. Exclusive with `notify.command`. |
+| `allowedGroups` / `allowedContacts` | `[]` | Explicit allowlist. Either address form of a chat (phone-number JID or `<id>@lid`) matches. |
+| `allowAll` | `false` | Monitor every group and DM; the explicit lists are ignored while on. Status updates, broadcast lists and channels are always excluded. |
+| `authDir` | `~/.whatsapp-monitor/auth` | Baileys credential directory. |
+| `notify.kind` | _(none)_ | Structured mode selector: `"openclaw-agent"` or `"webhook"`. Exclusive with `notify.command`. |
 | `notify.agent` | _(required if kind=openclaw-agent)_ | OpenClaw agent id (the `--agent` value). |
+| `notify.url` | _(required if kind=webhook)_ | POST target. `${VAR}` expanded from the environment at dispatch time. |
+| `notify.headers` | `{}` | Extra request headers (webhook mode). Values support `${VAR}`. |
 | `notify.sessionIdTemplate` | `"wa-monitor-{date}"` | Template with `{date}` (YYYY-MM-DD), `{week}` (YYYY-Www), `{chatId}`, `{chatIdSlug}` substitutions. |
 | `notify.behaviorFile` | `~/.whatsapp-monitor/behavior.md` | File prepended to each dispatch with a `---` separator. Re-read every call. |
 | `notify.command` | _(none)_ | Command mode: shell command invoked via `sh -c`. Receives JSON on stdin. Exclusive with `notify.kind`. |
@@ -521,6 +551,8 @@ Setting both `command` and `kind` is a config error — the loader rejects it wi
 | `notify.timeoutSec` | `120` | Hard cap on child process runtime. SIGTERM then 2s grace then SIGKILL. `0` disables. |
 | `notify.logFile` | `~/.whatsapp-monitor/notifications.jsonl` | Where each payload is appended regardless of command outcome. |
 | `notify.maxBufferedPerChat` | `50` | Safety cap; forces a flush if reached. |
+| `notify.includeRaw` | `false` | Include the raw Baileys proto (`rawMessage`) per message in dispatches and the log. Large; off by default. |
+| `notify.skipOwnMessages` | `false` | Drop messages the linked account sent itself (`fromMe: true`) before batching. |
 | `errorAlerts.command` | _(none)_ | Shell command invoked via `sh -c` when a service issue fires. Receives error-alert JSON on stdin and `WAM_ERROR_ALERT_KIND` / `WAM_ERROR_ALERT_MESSAGE` / `WAM_ERROR_ALERT_TIMESTAMP` env vars. Setting this enables error alerts; leaving it unset disables the pipeline entirely. |
 | `errorAlerts.throttleSec` | `900` | Per-kind throttle window (seconds). Same-kind alerts within this window append to the log but don't run the shell command. |
 | `errorAlerts.timeoutSec` | `60` | Hard cap on child runtime. SIGTERM → 2s grace → SIGKILL. `0` disables. |
@@ -573,12 +605,15 @@ The notifier produces a JSON payload with this shape for every batched dispatch:
       "text": "...",
       "type": "text",
       "upsertType": "notify",
-      "isGroup": true
+      "isGroup": true,
+      "fromMe": false
     }
     // ...
   ]
 }
 ```
+
+Per-message extras: `fromMe` is true for messages the linked account sent itself (any device). `chatIdAlt` / `senderAlt` appear when WhatsApp exposed the other address form of that party (`<id>@lid` vs. phone-number JID). `rawMessage` (the full Baileys proto) is only present with `notify.includeRaw: true`.
 
 **Command mode only**: the child also gets these env vars set, handy for shell conditionals: `WAM_CHAT_ID`, `WAM_CHAT_NAME`, `WAM_IS_GROUP` (`"true"`/`"false"`), `WAM_MESSAGE_COUNT`, `WAM_FIRST_TS`, `WAM_LAST_TS`. Structured mode doesn't need them — filtering logic belongs in the behavior brief.
 
@@ -911,6 +946,10 @@ export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 
 Add those to `~/.bashrc` (or equivalent) if the shell doesn't set them by default. If `loginctl enable-linger $USER` hasn't been run, the user services will also stop when the user logs out — enable lingering if the service should survive logout.
 
+### A DM never shows up even though the contact is allowlisted (LID addressing)
+
+WhatsApp increasingly addresses users by an opaque `<id>@lid` instead of their phone-number JID. The monitor resolves LIDs to phone-number JIDs whenever Baileys knows the mapping, and the allowlist matches either form — but a mapping isn't always available. Run `whatsapp-monitor messages -a`, have the contact send a message, and read the `DM:` line: it prints `phone-JID / <id>@lid` when both are known, or just the `@lid` form. Allowlist whatever form arrives (`config add <id>@lid` is not accepted by the CLI validator; add it to `allowedContacts` in the config file by hand).
+
 ### `notify test` exits non-zero
 
 The `[fail]` line names the failing step. In order of what it might be:
@@ -994,10 +1033,11 @@ The `rm -rf ~/.whatsapp-monitor` step is intentionally separate — users who pl
 - The CLI has **no send capability**. No code path in this tool can post a message to WhatsApp. If the agent wants to reply to someone, it must do so through a different channel (e.g. `@openclaw/whatsapp` on a separate bot number, email, SMS).
 - The notifier — `notify.command` (shell) or `notify.kind: "openclaw-agent"` (spawns `openclaw` directly) — runs as the user owning the service process with that user's full privileges. `command` mode has full shell access; `openclaw-agent` mode passes the behavior brief and message payload into the configured agent. Either way, the config file is user-owned; treat changes to it like changes to any other user script.
 - The JSONL log (`notifications.jsonl`) contains full message text. Treat it as sensitive.
+- `config.json` may hold webhook keys. The CLI writes it with mode `0600`; prefer `${VAR}` references resolved from the service manager's environment over inlined secrets.
 
 ## Prerequisites
 
-- Node.js >= 18 (`node --version`).
+- Node.js >= 20 (`node --version`). The tool runs on the Baileys 7 release-candidate line.
 - `whatsapp-monitor` on `PATH`, latest npm version (see Step 0).
 - For OpenClaw integration: `openclaw` CLI installed and reachable on `PATH` for the service user — including inside launchd/systemd (see process-manager notes above).
-- At least one chat in the allowlist (Step 2) before `run` will start.
+- At least one chat in the allowlist (Step 2), or `allowAll` on, before `run` will start.

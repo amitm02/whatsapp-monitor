@@ -2,8 +2,16 @@ import type { proto } from '@whiskeysockets/baileys'
 
 export interface NotifyConfig {
   command?: string
-  kind?: 'openclaw-agent'
+  kind?: 'openclaw-agent' | 'webhook'
   agent?: string
+  /** webhook mode: POST target. `${VAR}` references are expanded from the environment at dispatch time. */
+  url?: string
+  /** webhook mode: extra request headers. Values support `${VAR}` expansion. */
+  headers?: Record<string, string>
+  /** Include the raw Baileys proto (`rawMessage`) in dispatched payloads and the log. Default false. */
+  includeRaw?: boolean
+  /** Drop messages sent by the linked account itself before batching. Default false. */
+  skipOwnMessages?: boolean
   sessionIdTemplate?: string
   behaviorFile?: string
   quietPeriodSec?: number
@@ -61,6 +69,8 @@ export interface ResolvedNotifyBase {
   timeoutSec: number
   logFile: string
   maxBufferedPerChat: number
+  includeRaw: boolean
+  skipOwnMessages: boolean
 }
 
 export interface ResolvedNotifyCommand extends ResolvedNotifyBase {
@@ -75,15 +85,31 @@ export interface ResolvedNotifyOpenClaw extends ResolvedNotifyBase {
   behaviorFile: string
 }
 
+export interface ResolvedNotifyWebhook extends ResolvedNotifyBase {
+  mode: 'webhook'
+  url: string
+  headers: Record<string, string>
+}
+
 export interface ResolvedNotifyDisabled extends ResolvedNotifyBase {
   mode: 'disabled'
 }
 
-export type ResolvedNotify = ResolvedNotifyCommand | ResolvedNotifyOpenClaw | ResolvedNotifyDisabled
+export type ResolvedNotify =
+  | ResolvedNotifyCommand
+  | ResolvedNotifyOpenClaw
+  | ResolvedNotifyWebhook
+  | ResolvedNotifyDisabled
 
 export interface MonitorConfig {
   allowedGroups: string[]
   allowedContacts: string[]
+  /**
+   * Monitor every group and DM instead of an explicit allowlist. Status
+   * updates, broadcast lists and newsletters are still excluded. Opt-in;
+   * the allowlist is ignored while this is true.
+   */
+  allowAll?: boolean
   authDir: string
   notify?: NotifyConfig
   errorAlerts?: ErrorAlertsConfig
@@ -138,6 +164,16 @@ export interface MonitorMessage {
   type: MessageType
   upsertType: 'notify' | 'append' | 'unknown'
   isGroup: boolean
+  /** true when the linked account itself sent this message (from any device). */
+  fromMe: boolean
+  /**
+   * Alternate address for the same chat, when WhatsApp exposed one: the
+   * `<id>@lid` form when `chatId` is a phone-number JID, or vice versa when
+   * the LID could not be resolved to a phone number.
+   */
+  chatIdAlt?: string
+  /** Alternate address for the sender (same convention as `chatIdAlt`). */
+  senderAlt?: string
   quotedMessage?: QuotedMessage
   rawMessage?: unknown
 }

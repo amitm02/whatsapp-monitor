@@ -1,5 +1,6 @@
 import { Command } from 'commander'
 import { createClient, formatTimestamp } from '../utils.js'
+import { hasAllowlist } from '../../config.js'
 
 export const messagesCommand = new Command('messages')
   .description('Stream messages and events from allowed chats')
@@ -22,7 +23,7 @@ export const messagesCommand = new Command('messages')
     const { client, config } = await createClient({ verbose, skipAllowlist: showAll })
 
     // Check if there are any allowed chats (unless --all is used)
-    if (!showAll && config.allowedGroups.length === 0 && config.allowedContacts.length === 0) {
+    if (!showAll && !hasAllowlist(config)) {
       console.error(
         'No chats in allowlist. Add chats using: whatsapp-monitor config add <id>'
       )
@@ -120,8 +121,10 @@ export const messagesCommand = new Command('messages')
       if (options.json) {
         console.log(JSON.stringify({ event: 'message', data: msg }))
       } else {
-        const chatLabel = msg.chatName ? `"${msg.chatName}" (${msg.chatId})` : msg.chatId
-        const senderLabel = msg.senderName ? `${msg.senderName} (${msg.sender})` : msg.sender
+        const chatAddr = msg.chatIdAlt ? `${msg.chatId} / ${msg.chatIdAlt}` : msg.chatId
+        const chatLabel = msg.chatName ? `"${msg.chatName}" (${chatAddr})` : chatAddr
+        const senderAddr = msg.senderAlt ? `${msg.sender} / ${msg.senderAlt}` : msg.sender
+        const senderLabel = (msg.senderName ? `${msg.senderName} (${senderAddr})` : senderAddr) + (msg.fromMe ? ' [me]' : '')
         const timeLabel = formatTimestamp(msg.timestamp)
         const upsertLabel = msg.upsertType === 'append' ? ' [queued]' : ''
 

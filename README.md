@@ -1,6 +1,6 @@
 # whatsapp-monitor
 
-A **read-only** WhatsApp monitoring service using Baileys. Runs as a persistent listener, filters by an allowlist, and hands batched notifications to a command of your choice — a webhook, an OpenClaw agent, a log, anything that reads JSON from stdin.
+A **read-only** WhatsApp monitoring service using Baileys 7. Runs as a persistent listener, filters by an allowlist (or monitors everything), and hands batched notifications to a notifier of your choice — an HTTP webhook, an OpenClaw agent, or any shell command that reads JSON from stdin.
 
 > This is **monitoring**, not a chat channel. It surfaces messages from an external WhatsApp account *into* another tool. It cannot send messages.
 >
@@ -32,7 +32,7 @@ npm run build
 npm link
 ```
 
-Requires Node.js >= 18.
+Requires Node.js >= 20 (Baileys 7).
 
 ## Quick start
 
@@ -44,6 +44,8 @@ Requires Node.js >= 18.
 
    Scan the QR with WhatsApp → Settings → Linked Devices → Link a Device. For headless/agent setups use the pairing code flow: `whatsapp-monitor link --code --phone 12345678901`.
 
+   What a healthy link looks like: QR → scan → `connection closed: reason=restartRequired(515)` → reconnect a few seconds later → `Connected! Waiting for sync to complete...` → a short wait while your phone finishes "Logging in…" → `Successfully linked to WhatsApp!`. If WhatsApp answers with a 401 during linking, `link` wipes the dead keys and shows a fresh QR by itself; if it keeps failing, run `whatsapp-monitor link --reset`.
+
 2. **Pick what to monitor**:
 
    ```bash
@@ -51,7 +53,13 @@ Requires Node.js >= 18.
    whatsapp-monitor config add 1234567890@g.us
    ```
 
-3. **Configure a notifier** in `~/.whatsapp-monitor/config.json`. Pick one of the two modes:
+   Or monitor every group and DM (status updates, broadcast lists and channels are still excluded):
+
+   ```bash
+   whatsapp-monitor config allow-all on
+   ```
+
+3. **Configure a notifier** in `~/.whatsapp-monitor/config.json`. Pick one of the three modes:
 
    ```json
    // Structured mode — first-class OpenClaw integration, no shell quoting
@@ -65,6 +73,21 @@ Requires Node.js >= 18.
        "behaviorFile": "~/.whatsapp-monitor/behavior.md",
        "quietPeriodSec": 30,
        "timeoutSec": 120
+     }
+   }
+   ```
+
+   ```json
+   // Webhook mode — HTTP POST of the JSON payload, no shell. ${VAR} is expanded from the environment.
+   {
+     "allowedGroups": ["1234567890@g.us"],
+     "allowedContacts": [],
+     "notify": {
+       "kind": "webhook",
+       "url": "https://api2.cursor.sh/automations/webhook/...",
+       "headers": { "Authorization": "Bearer ${CURSOR_WEBHOOK_KEY}" },
+       "quietPeriodSec": 30,
+       "timeoutSec": 30
      }
    }
    ```
@@ -105,10 +128,16 @@ Requires Node.js >= 18.
 Each notification:
 
 1. Is appended to `~/.whatsapp-monitor/notifications.jsonl` (durable record).
-2. Runs `notify.command` via `sh -c`, with the JSON payload written to the child's **stdin**.
-3. Exposes a few convenience env vars: `WAM_CHAT_ID`, `WAM_CHAT_NAME`, `WAM_IS_GROUP`, `WAM_MESSAGE_COUNT`, `WAM_FIRST_TS`, `WAM_LAST_TS`.
+2. Is handed to the configured notifier: `kind: "webhook"` POSTs it as the request body; `kind: "openclaw-agent"` passes it to `openclaw agent --message`; `command` runs `sh -c` with the JSON on the child's **stdin**.
+3. Command mode also exposes a few convenience env vars: `WAM_CHAT_ID`, `WAM_CHAT_NAME`, `WAM_IS_GROUP`, `WAM_MESSAGE_COUNT`, `WAM_FIRST_TS`, `WAM_LAST_TS`.
 
 Non-zero exits are logged to stderr but don't crash the service. Invocations for the same chat are serialized (no overlap).
+
+### What your phone sees
+
+- **No read receipts.** The monitor never marks messages as read, so no blue ticks appear because of it. Messages stay unread until you open them on your phone.
+- **Phone notifications keep working.** The linked device never announces itself as online (`markOnlineOnConnect: false`), so WhatsApp keeps delivering notifications to your phone.
+- **Own messages.** Messages you send (from the phone or any linked device) are captured with `fromMe: true`; set `notify.skipOwnMessages: true` to drop them.
 
 ### Payload shape
 
@@ -122,7 +151,7 @@ Non-zero exits are logged to stderr but don't crash the service. Invocations for
   "messageCount": 3,
   "senderCount": 2,
   "messages": [
-    { "id": "...", "sender": "...", "senderName": "Mom", "text": "...", "timestamp": 1713300000000, "type": "text", "upsertType": "notify", "chatId": "1234567890@g.us", "isGroup": true },
+    { "id": "...", "sender": "...", "senderName": "Mom", "text": "...", "timestamp": 1713300000000, "type": "text", "upsertType": "notify", "chatId": "1234567890@g.us", "isGroup": true, "fromMe": false },
     // ...
   ]
 }
@@ -130,12 +159,16 @@ Non-zero exits are logged to stderr but don't crash the service. Invocations for
 
 When `quietPeriodSec: 0`, the same shape is emitted with `messageCount: 1` per message — consumers don't need to branch on two shapes.
 
+`fromMe` marks messages the linked account sent itself (from the phone or another linked device). Set `notify.skipOwnMessages: true` to drop those before batching. Messages may also carry `chatIdAlt` / `senderAlt` with the other address form of the same party (WhatsApp's `@lid` id vs. the phone-number JID). The raw Baileys proto is **not** included unless `notify.includeRaw: true`.
+
 ### `notify` config reference
 
 | Field | Default | Description |
 |---|---|---|
-| `kind` | _(none)_ | Structured mode. `"openclaw-agent"` is the only supported value today. Exclusive with `command`. |
+| `kind` | _(none)_ | Structured mode: `"openclaw-agent"` or `"webhook"`. Exclusive with `command`. |
 | `agent` | _(required if kind=openclaw-agent)_ | OpenClaw agent id passed as `--agent`. |
+| `url` | _(required if kind=webhook)_ | POST target. `${VAR}` references are expanded from the environment at dispatch time. |
+| `headers` | `{}` | Extra request headers for webhook mode (e.g. `Authorization`). Values support `${VAR}`. `Content-Type: application/json` is added unless you set one. |
 | `sessionIdTemplate` | `"wa-monitor-{date}"` | Template with `{date}`, `{week}`, `{chatId}`, `{chatIdSlug}` substitutions. |
 | `behaviorFile` | `~/.whatsapp-monitor/behavior.md` | File prepended to each dispatch with a `---` separator. Re-read every call. |
 | `command` | _(none)_ | Command mode: shell command invoked via `sh -c`. Receives JSON on stdin. Exclusive with `kind`. |
@@ -143,6 +176,8 @@ When `quietPeriodSec: 0`, the same shape is emitted with `messageCount: 1` per m
 | `timeoutSec` | `120` | Hard cap on child process runtime. SIGTERM then 2s grace then SIGKILL. `0` disables. |
 | `logFile` | `~/.whatsapp-monitor/notifications.jsonl` | Where each payload is appended regardless of command outcome. |
 | `maxBufferedPerChat` | `50` | Safety cap on buffered messages per chat before forced flush. |
+| `includeRaw` | `false` | Include the raw Baileys proto (`rawMessage`) in each message. Off by default: it is large and noisy. |
+| `skipOwnMessages` | `false` | Drop messages sent by the linked account itself (`fromMe`) before batching. |
 
 ### Recipes
 
@@ -159,7 +194,14 @@ When `quietPeriodSec: 0`, the same shape is emitted with `messageCount: 1` per m
 
 # Only ping on group messages
 "command": "[ \"$WAM_IS_GROUP\" = \"true\" ] && openclaw agent --agent main --session-id \"wa-monitor-$(date +%F)\" --message \"$(cat)\" || cat >/dev/null"
+
+# Cursor Automation webhook from command mode (prefer kind: "webhook" instead — no shell, no quoting)
+"command": "curl -sS -f -X POST \"$CURSOR_WEBHOOK_URL\" -H \"Authorization: Bearer $CURSOR_WEBHOOK_KEY\" -H 'Content-Type: application/json' --data-binary @-"
 ```
+
+Webhook mode maps HTTP results onto the same failure accounting as the other modes: a 2xx response counts as success, anything else (or a network error / timeout) counts as a dispatch failure for the `dispatchFailures` error alert.
+
+Secrets: `${VAR}` in `url` / `headers` is resolved from the `run` process environment, so put keys in the launchd plist's `EnvironmentVariables` (or the systemd unit's `Environment=`) rather than in the config file. If you do inline them, note that `config.json` is written with mode `0600` by the CLI.
 
 > **Security**: `notify.command` runs as the user owning the service process, with full shell access. The config file is user-owned — treat it accordingly.
 
@@ -167,7 +209,7 @@ When `quietPeriodSec: 0`, the same shape is emitted with `messageCount: 1` per m
 
 ### macOS (launchd)
 
-Write `~/Library/LaunchAgents/com.whatsapp-monitor.run.plist`:
+Write `~/Library/LaunchAgents/com.whatsapp-monitor.run.plist`. Use the output of `which node` and `which whatsapp-monitor` for the two program paths, and put any webhook secrets under `EnvironmentVariables` so `config.json` can reference them as `${VAR}`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -177,13 +219,22 @@ Write `~/Library/LaunchAgents/com.whatsapp-monitor.run.plist`:
   <key>Label</key><string>com.whatsapp-monitor.run</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/whatsapp-monitor</string>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/opt/homebrew/bin/whatsapp-monitor</string>
     <string>run</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key><string>/Users/you</string>
+    <key>CURSOR_WEBHOOK_URL</key><string>https://api2.cursor.sh/automations/webhook/...</string>
+    <key>CURSOR_WEBHOOK_KEY</key><string>crsr_...</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>/tmp/whatsapp-monitor.out.log</string>
-  <key>StandardErrorPath</key><string>/tmp/whatsapp-monitor.err.log</string>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>/Users/you/.whatsapp-monitor/run.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/.whatsapp-monitor/run.log</string>
 </dict>
 </plist>
 ```
@@ -191,11 +242,12 @@ Write `~/Library/LaunchAgents/com.whatsapp-monitor.run.plist`:
 Then:
 
 ```bash
+chmod 600 ~/Library/LaunchAgents/com.whatsapp-monitor.run.plist
 launchctl load ~/Library/LaunchAgents/com.whatsapp-monitor.run.plist
-launchctl start com.whatsapp-monitor.run
+whatsapp-monitor status
 ```
 
-Adjust `/usr/local/bin/whatsapp-monitor` to match `which whatsapp-monitor`.
+launchd reads `EnvironmentVariables` at load time, so after editing the plist run `launchctl unload` followed by `launchctl load`. To check what the running service actually has: `launchctl print gui/$(id -u)/com.whatsapp-monitor.run | grep CURSOR_`.
 
 ### Linux (systemd user service)
 
@@ -232,10 +284,12 @@ pm2 save
 | Command | Purpose |
 |---|---|
 | `whatsapp-monitor run` | Persistent listener. The primary mode. |
-| `whatsapp-monitor notify test` | Run `notify.command` once with a synthetic payload. |
+| `whatsapp-monitor status [--json]` | Readiness and live-state probe. Exits 1 if not ready. |
+| `whatsapp-monitor notify test` | Run the configured notifier once with a synthetic payload. |
 | `whatsapp-monitor link` | Link WhatsApp account (QR or pairing code). |
 | `whatsapp-monitor groups` | List available groups with their IDs. |
 | `whatsapp-monitor config add/remove/list` | Manage the allowlist. |
+| `whatsapp-monitor config allow-all on\|off` | Monitor every group and DM instead of an explicit allowlist. |
 | `whatsapp-monitor reset` | Reset auth state (requires re-linking). |
 
 ### Debugging / inspection commands
@@ -244,6 +298,7 @@ These are for ad-hoc debugging. Prefer `run` for ongoing monitoring.
 
 | Command | Purpose |
 |---|---|
+| `whatsapp-monitor run -v --no-notify` | Run the real listener without dispatching (payloads still go to the JSONL log). Good first test after linking. |
 | `whatsapp-monitor messages` | Connect, fetch queued messages, exit. `-f` keeps running but is no substitute for the service. |
 | `whatsapp-monitor events` | Stream raw Baileys events. |
 
@@ -257,6 +312,7 @@ Stored at `~/.whatsapp-monitor/config.json`:
 {
   "allowedGroups": ["1234567890@g.us"],
   "allowedContacts": ["1234567890@s.whatsapp.net"],
+  "allowAll": false,
   "authDir": "/Users/you/.whatsapp-monitor/auth",
   "notify": {
     "kind": "openclaw-agent",
@@ -269,10 +325,13 @@ Stored at `~/.whatsapp-monitor/config.json`:
 }
 ```
 
+`allowAll: true` (or `config allow-all on`) monitors every group and DM and ignores the two lists. Status updates, broadcast lists and channels are excluded either way.
+
 ### Security
 
-- **Allowlist-based**: only messages from explicitly allowed chats are surfaced.
-- **Secure default**: if the allowlist is empty, `run` refuses to start.
+- **Allowlist-based**: only messages from explicitly allowed chats are surfaced, unless you opt into `allowAll`.
+- **Secure default**: if the allowlist is empty and `allowAll` is off, `run` refuses to start.
+- **Config permissions**: the CLI writes `config.json` with mode `0600`, since it may hold webhook keys. Prefer `${VAR}` references and the service manager's environment for secrets anyway.
 - **Read-only**: the client does not expose any methods to send messages.
 
 ## Library usage
@@ -303,6 +362,9 @@ await client.connect()
 - Connection-timing drops during reconnect are real.
 - Server-side retention is limited.
 - 14+ days of phone inactivity logs out linked devices.
+- **LID addressing.** WhatsApp increasingly identifies users by an opaque `<id>@lid` instead of the phone-number JID. Baileys 7 exposes the other form when it knows it (`remoteJidAlt` / `participantAlt`, plus a LID⇄PN store) and this tool resolves to the phone-number JID whenever possible, but a mapping is not always available. If a DM never shows up, run `whatsapp-monitor messages -a` to see both address forms (`chatId / chatIdAlt`) and allowlist whichever one arrives — either form matches.
+
+This project tracks the Baileys 7 release-candidate line (`7.0.0-rc*`); there is no stable 7.0.0 yet.
 
 A persistent listener closes all of these gaps as much as WhatsApp allows. Run it under a process manager; don't rely on one-shot `messages` for anything important.
 
@@ -320,6 +382,9 @@ interface MonitorMessage {
   type: 'text' | 'image' | 'video' | 'audio' | 'document' | 'sticker' | 'reaction' | 'poll' | 'location' | 'contact' | 'unknown'
   upsertType: 'notify' | 'append' | 'unknown'
   isGroup: boolean
+  fromMe: boolean
+  chatIdAlt?: string   // other address form of the chat (LID vs phone JID), when known
+  senderAlt?: string   // same, for the sender
   quotedMessage?: { id: string; sender: string; text?: string }
 }
 ```

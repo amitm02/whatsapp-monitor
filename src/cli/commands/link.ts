@@ -1,6 +1,6 @@
 import { Command } from 'commander'
 import { rm } from 'fs/promises'
-import { existsSync } from 'fs'
+import { existsSync, readdirSync } from 'fs'
 import { createClient, displayQR } from '../utils.js'
 import { loadConfig, hasExistingAuth } from '../../config.js'
 
@@ -40,8 +40,14 @@ export const linkCommand = new Command('link')
       await rm(config.authDir, { recursive: true })
     }
 
-    // Check for existing credentials (after potential reset)
+    // Check for existing credentials (after potential reset).
     if (hasExistingAuth(config.authDir)) {
+      if (isPairingIncomplete(config.authDir)) {
+        console.error('Error: a previous linking attempt never completed (creds saved, but no session keys).')
+        console.error('WhatsApp will not accept those keys again. Start over with:')
+        console.error('  whatsapp-monitor link --reset')
+        process.exit(1)
+      }
       console.error('Error: Existing authentication found.')
       console.error('To link a new device, either:')
       console.error('  - Use --reset flag: whatsapp-monitor link --reset ...')
@@ -53,9 +59,23 @@ export const linkCommand = new Command('link')
     if (options.code) {
       await linkWithPairingCode(options.phone!, options.name, options.verbose)
     } else {
-      await linkWithQR(options.name, options.verbose)
+      await linkWithQR(config.authDir, options.name, options.verbose)
     }
   })
+
+/**
+ * A pairing that died between the QR scan and the post-scan restart leaves
+ * creds.json behind with no session/app-state keys next to it. (Baileys'
+ * `creds.registered` can't be used: the QR flow never sets it.)
+ */
+function isPairingIncomplete(authDir: string): boolean {
+  try {
+    const entries = readdirSync(authDir)
+    return !entries.some((f) => f.startsWith('session-') || f.startsWith('app-state-sync-key-'))
+  } catch {
+    return false
+  }
+}
 
 async function linkWithPairingCode(phoneNumber: string, deviceName?: string, verbose?: boolean): Promise<void> {
   console.log('Requesting pairing code...')
@@ -103,11 +123,10 @@ async function linkWithPairingCode(phoneNumber: string, deviceName?: string, ver
     }
   })
 
-  // Wait for full sync completion before exiting
+  // Wait for full sync completion, then for WhatsApp to confirm the device
+  // registration (the phone shows "Logging in…" until then), before exiting.
   client.onReady(() => {
-    console.log('\nSuccessfully linked to WhatsApp!')
-    console.log('Your session has been saved. You can now use other commands.')
-    process.exit(0)
+    void finishLinking(client)
   })
 
   await client.connect()
@@ -119,11 +138,48 @@ async function linkWithPairingCode(phoneNumber: string, deviceName?: string, ver
   })
 }
 
-async function linkWithQR(deviceName?: string, verbose?: boolean): Promise<void> {
+const MAX_AUTO_RESTARTS = 2
+const HANDSHAKE_WAIT_MS = 90_000
+// After the notification backlog is drained Baileys runs the app-state
+// resync the phone is waiting on; give that time to finish before we drop.
+const POST_HANDSHAKE_GRACE_MS = 10_000
+
+let finishing = false
+
+async function finishLinking(client: {
+  isRegistered: () => boolean
+  hasDrainedPendingNotifications: () => boolean
+  disconnect: () => Promise<void>
+}): Promise<void> {
+  if (finishing) return
+  finishing = true
+  console.log('\nConnected and synced. Finishing the handshake with your phone...')
+  console.log('(Your phone shows "Logging in…" until this completes — keep WhatsApp open.)')
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const done = () => client.isRegistered() || client.hasDrainedPendingNotifications()
+  const deadline = Date.now() + HANDSHAKE_WAIT_MS
+  while (!done() && Date.now() < deadline) {
+    await sleep(500)
+  }
+  if (done()) {
+    await sleep(POST_HANDSHAKE_GRACE_MS)
+    console.log('\nSuccessfully linked to WhatsApp!')
+    console.log('Your session has been saved. You can now use other commands.')
+  } else {
+    console.log('\nLinked, but the handshake did not complete within 90s.')
+    console.log('The session is saved. If your phone is still on "Logging in…", start the service')
+    console.log('(`whatsapp-monitor run`) — it usually completes on the next connection.')
+  }
+  await client.disconnect().catch(() => {})
+  process.exit(0)
+}
+
+async function linkWithQR(authDir: string, deviceName?: string, verbose?: boolean): Promise<void> {
   console.log('Starting WhatsApp connection...')
   console.log('Scan the QR code with your WhatsApp app\n')
 
   const { client } = await createClient({ browserName: deviceName, verbose })
+  let autoRestarts = 0
 
   client.onQR((qr) => {
     displayQR(qr)
@@ -134,17 +190,34 @@ async function linkWithQR(deviceName?: string, verbose?: boolean): Promise<void>
       console.log('\nConnected! Waiting for sync to complete...')
       console.log('(Keep WhatsApp open on your phone until this finishes)')
     } else if (state === 'logged_out') {
-      console.log('Session expired. Waiting for new QR code...')
+      // During linking, a 401 means WhatsApp rejected the keys on disk —
+      // typically a pairing that never finished its post-scan restart.
+      // The client stops reconnecting on logged_out, so start over here
+      // with a clean auth dir and a fresh QR rather than exiting.
+      if (autoRestarts >= MAX_AUTO_RESTARTS) {
+        console.error('\nWhatsApp rejected the pairing repeatedly. Try again: whatsapp-monitor link --reset')
+        process.exit(1)
+      }
+      autoRestarts++
+      console.log('\nWhatsApp rejected the saved pairing (401). Starting over with a fresh QR code...\n')
+      void (async () => {
+        try {
+          await rm(authDir, { recursive: true, force: true })
+          await client.connect()
+        } catch (err) {
+          console.error('Failed to restart linking:', err instanceof Error ? err.message : err)
+          process.exit(1)
+        }
+      })()
     } else if (state === 'disconnected') {
       console.log('Disconnected. Reconnecting...')
     }
   })
 
-  // Wait for full sync completion before exiting
+  // Wait for full sync completion, then for WhatsApp to confirm the device
+  // registration (the phone shows "Logging in…" until then), before exiting.
   client.onReady(() => {
-    console.log('\nSuccessfully linked to WhatsApp!')
-    console.log('Your session has been saved. You can now use other commands.')
-    process.exit(0)
+    void finishLinking(client)
   })
 
   await client.connect()

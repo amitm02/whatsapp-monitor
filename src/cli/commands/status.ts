@@ -9,6 +9,7 @@ import {
   resolveNotify,
   resolveErrorAlerts,
   hasExistingAuth,
+  hasAllowlist,
   getConfigPath,
   getConfigDir,
   NotifyConfigError,
@@ -62,6 +63,7 @@ interface StatusReport {
     linked: boolean
   }
   allowlist: {
+    allowAll: boolean
     groups: number
     contacts: number
     empty: boolean
@@ -69,6 +71,14 @@ interface StatusReport {
   notify:
     | { mode: 'disabled' }
     | { mode: 'command'; command: string; quietPeriodSec: number; timeoutSec: number; logFile: string }
+    | {
+        mode: 'webhook'
+        url: string
+        headerNames: string[]
+        quietPeriodSec: number
+        timeoutSec: number
+        logFile: string
+      }
     | {
         mode: 'openclaw-agent'
         agent: string
@@ -140,9 +150,10 @@ async function buildStatus(): Promise<StatusReport> {
   const linked = authDir ? hasExistingAuth(authDir) : false
   if (!linked) blockers.push('not linked — run `whatsapp-monitor link`')
 
+  const allowAll = config?.allowAll === true
   const groups = config?.allowedGroups.length ?? 0
   const contacts = config?.allowedContacts.length ?? 0
-  const empty = groups + contacts === 0
+  const empty = config ? !hasAllowlist(config) : true
   if (empty) blockers.push('allowlist is empty — `whatsapp-monitor run` will refuse to start')
 
   let notify: ResolvedNotify | undefined
@@ -185,7 +196,7 @@ async function buildStatus(): Promise<StatusReport> {
     configPath,
     configError,
     auth: { authDir, linked },
-    allowlist: { groups, contacts, empty },
+    allowlist: { allowAll, groups, contacts, empty },
     notify: notifySection,
     log,
     runProcesses,
@@ -250,6 +261,17 @@ function summarizeNotify(notify: ResolvedNotify | undefined): StatusReport['noti
     return {
       mode: 'command',
       command: notify.command,
+      quietPeriodSec: notify.quietPeriodSec,
+      timeoutSec: notify.timeoutSec,
+      logFile: notify.logFile,
+    }
+  }
+  if (notify.mode === 'webhook') {
+    return {
+      mode: 'webhook',
+      // Raw template, not env-expanded — status must never print a secret.
+      url: notify.url,
+      headerNames: Object.keys(notify.headers),
       quietPeriodSec: notify.quietPeriodSec,
       timeoutSec: notify.timeoutSec,
       logFile: notify.logFile,
@@ -341,8 +363,12 @@ function printHuman(r: StatusReport): void {
 
   console.log('')
   console.log('Allowlist:')
-  console.log(`  Groups:   ${r.allowlist.groups}`)
-  console.log(`  Contacts: ${r.allowlist.contacts}`)
+  if (r.allowlist.allowAll) {
+    console.log('  Mode:     ALL groups and DMs (allowAll=true; explicit lists ignored)')
+  } else {
+    console.log(`  Groups:   ${r.allowlist.groups}`)
+    console.log(`  Contacts: ${r.allowlist.contacts}`)
+  }
   if (r.allowlist.empty) console.log('  ✗ empty — `run` will refuse to start')
 
   console.log('')
@@ -353,6 +379,13 @@ function printHuman(r: StatusReport): void {
   } else if (n.mode === 'command') {
     console.log('  Mode:          command')
     console.log(`  Command:       ${n.command}`)
+    console.log(`  Quiet period:  ${n.quietPeriodSec}s`)
+    console.log(`  Timeout:       ${n.timeoutSec === 0 ? 'disabled' : n.timeoutSec + 's'}`)
+    console.log(`  Log file:      ${n.logFile}`)
+  } else if (n.mode === 'webhook') {
+    console.log('  Mode:          webhook')
+    console.log(`  URL:           ${n.url}`)
+    console.log(`  Headers:       ${n.headerNames.length ? n.headerNames.join(', ') : '(none)'}`)
     console.log(`  Quiet period:  ${n.quietPeriodSec}s`)
     console.log(`  Timeout:       ${n.timeoutSec === 0 ? 'disabled' : n.timeoutSec + 's'}`)
     console.log(`  Log file:      ${n.logFile}`)

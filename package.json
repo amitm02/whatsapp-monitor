@@ -1,6 +1,6 @@
 {
   "name": "whatsapp-monitor",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Read-only WhatsApp monitoring service using Baileys, with a shell-command notify pipeline",
   "type": "module",
   "main": "./dist/index.js",
@@ -34,8 +34,10 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.16",
+    "@hapi/boom": "^9.1.4",
+    "@whiskeysockets/baileys": "^7.0.0-rc14",
     "commander": "^12.1.0",
+    "pino": "^9.6.0",
     "qrcode-terminal": "^0.12.0"
   },
   "devDependencies": {
@@ -43,6 +45,6 @@
     "typescript": "^5.7.3"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   }
 }
