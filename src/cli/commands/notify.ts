@@ -126,6 +126,7 @@ function syntheticPayload(): NotificationPayload {
     lastTimestamp: now,
     messageCount: 1,
     senderCount: 1,
+    ownMessageCount: 0,
     messages: [
       {
         id: 'synthetic-1',

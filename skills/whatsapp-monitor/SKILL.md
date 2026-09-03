@@ -594,6 +594,7 @@ The notifier produces a JSON payload with this shape for every batched dispatch:
   "lastTimestamp": 1713300180000,
   "messageCount": 3,
   "senderCount": 2,
+  "ownMessageCount": 0,
   "messages": [
     {
       "id": "...",
@@ -613,7 +614,7 @@ The notifier produces a JSON payload with this shape for every batched dispatch:
 }
 ```
 
-Per-message extras: `fromMe` is true for messages the linked account sent itself (any device). `chatIdAlt` / `senderAlt` appear when WhatsApp exposed the other address form of that party (`<id>@lid` vs. phone-number JID). `rawMessage` (the full Baileys proto) is only present with `notify.includeRaw: true`.
+Per-message extras: `fromMe` is true for messages the linked account sent itself (any device); those also carry `senderName: "Me"` / `"Me (<push name>)"` and are counted in the top-level `ownMessageCount`. When briefing an agent, tell it that `Me` messages are the user's own words — they are context, not something to react to. `chatIdAlt` / `senderAlt` appear when WhatsApp exposed the other address form of that party (`<id>@lid` vs. phone-number JID). `rawMessage` (the full Baileys proto) is only present with `notify.includeRaw: true`.
 
 **Command mode only**: the child also gets these env vars set, handy for shell conditionals: `WAM_CHAT_ID`, `WAM_CHAT_NAME`, `WAM_IS_GROUP` (`"true"`/`"false"`), `WAM_MESSAGE_COUNT`, `WAM_FIRST_TS`, `WAM_LAST_TS`. Structured mode doesn't need them — filtering logic belongs in the behavior brief.
 

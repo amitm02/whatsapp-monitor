@@ -137,7 +137,7 @@ Non-zero exits are logged to stderr but don't crash the service. Invocations for
 
 - **No read receipts.** The monitor never marks messages as read, so no blue ticks appear because of it. Messages stay unread until you open them on your phone.
 - **Phone notifications keep working.** The linked device never announces itself as online (`markOnlineOnConnect: false`), so WhatsApp keeps delivering notifications to your phone.
-- **Own messages.** Messages you send (from the phone or any linked device) are captured with `fromMe: true`; set `notify.skipOwnMessages: true` to drop them.
+- **Own messages.** Messages you send (from the phone or any linked device) are captured with `fromMe: true` and `senderName: "Me"`, which gives a downstream agent both sides of each conversation. Set `notify.skipOwnMessages: true` to drop them instead.
 
 ### Payload shape
 
@@ -150,8 +150,10 @@ Non-zero exits are logged to stderr but don't crash the service. Invocations for
   "lastTimestamp": 1713300180000,
   "messageCount": 3,
   "senderCount": 2,
+  "ownMessageCount": 1,
   "messages": [
     { "id": "...", "sender": "...", "senderName": "Mom", "text": "...", "timestamp": 1713300000000, "type": "text", "upsertType": "notify", "chatId": "1234567890@g.us", "isGroup": true, "fromMe": false },
+    { "id": "...", "sender": "<your jid>", "senderName": "Me (Dana)", "text": "...", "timestamp": 1713300060000, "type": "text", "upsertType": "notify", "chatId": "1234567890@g.us", "isGroup": true, "fromMe": true },
     // ...
   ]
 }
@@ -159,7 +161,7 @@ Non-zero exits are logged to stderr but don't crash the service. Invocations for
 
 When `quietPeriodSec: 0`, the same shape is emitted with `messageCount: 1` per message — consumers don't need to branch on two shapes.
 
-`fromMe` marks messages the linked account sent itself (from the phone or another linked device). Set `notify.skipOwnMessages: true` to drop those before batching. Messages may also carry `chatIdAlt` / `senderAlt` with the other address form of the same party (WhatsApp's `@lid` id vs. the phone-number JID). The raw Baileys proto is **not** included unless `notify.includeRaw: true`.
+`fromMe` marks messages the linked account sent itself (from the phone or another linked device). Those are also labelled `senderName: "Me"` (or `"Me (<push name>)"`) and counted in `ownMessageCount`, so an agent reading the payload as context can't mistake your words for a contact's. Set `notify.skipOwnMessages: true` to drop them before batching instead. Messages may also carry `chatIdAlt` / `senderAlt` with the other address form of the same party (WhatsApp's `@lid` id vs. the phone-number JID). The raw Baileys proto is **not** included unless `notify.includeRaw: true`.
 
 ### `notify` config reference
 

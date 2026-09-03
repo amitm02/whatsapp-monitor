@@ -106,6 +106,7 @@ function buildPayload(messages: MonitorMessage[]): NotificationPayload {
     lastTimestamp: last.timestamp,
     messageCount: messages.length,
     senderCount: senders.size,
+    ownMessageCount: messages.filter((m) => m.fromMe).length,
     messages,
   }
 }

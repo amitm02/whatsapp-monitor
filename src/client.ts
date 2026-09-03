@@ -1134,7 +1134,10 @@ export class WhatsAppMonitor {
       chatId,
       chatName,
       sender,
-      senderName: msg.pushName || undefined,
+      // Own messages are labelled explicitly: downstream agents read the
+      // payload as context and must not mistake the user's words for a
+      // contact's. `fromMe` carries the same fact for programmatic use.
+      senderName: fromMe ? (msg.pushName ? `Me (${msg.pushName})` : 'Me') : msg.pushName || undefined,
       timestamp,
       text,
       type,

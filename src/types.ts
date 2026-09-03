@@ -123,6 +123,8 @@ export interface NotificationPayload {
   lastTimestamp: number
   messageCount: number
   senderCount: number
+  /** How many of `messages` were sent by the linked account itself (`fromMe: true`). */
+  ownMessageCount: number
   messages: MonitorMessage[]
 }
 
@@ -164,7 +166,11 @@ export interface MonitorMessage {
   type: MessageType
   upsertType: 'notify' | 'append' | 'unknown'
   isGroup: boolean
-  /** true when the linked account itself sent this message (from any device). */
+  /**
+   * true when the linked account itself sent this message (from any device).
+   * Such messages also get `senderName` of the form "Me" / "Me (<push name>)"
+   * so a consumer reading the payload as text can't miss them.
+   */
   fromMe: boolean
   /**
    * Alternate address for the same chat, when WhatsApp exposed one: the
