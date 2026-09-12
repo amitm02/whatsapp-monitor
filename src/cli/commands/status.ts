@@ -12,8 +12,10 @@ import {
   hasAllowlist,
   getConfigPath,
   getConfigDir,
+  resolveMedia,
   NotifyConfigError,
 } from '../../config.js'
+import { MediaStore } from '../../media-store.js'
 import type {
   NotificationPayload,
   ResolvedErrorAlerts,
@@ -53,6 +55,22 @@ interface LiveState {
   lastActivityAt: number
   reconnectAttempts: number
   idleSec: number
+  media?: RuntimeState['media']
+}
+
+interface MediaSection {
+  enabled: boolean
+  dir: string
+  baseUrl: string
+  serve: { enabled: boolean; host: string; port: number; allowCidrs: string[]; tokenRequired: boolean }
+  retentionHours: number
+  types: string[]
+  files?: number
+  bytes?: number
+  /** From the live `run` process, when one is up. */
+  serving?: boolean
+  address?: string | null
+  serverError?: string
 }
 
 interface StatusReport {
@@ -92,6 +110,7 @@ interface StatusReport {
         logFile: string
       }
   log: LogSummary
+  media: MediaSection
   runProcesses: RunProcess[]
   live: LiveState | null
   errorAlerts:
@@ -191,6 +210,10 @@ async function buildStatus(): Promise<StatusReport> {
 
   const errorAlerts = resolveErrorAlerts(config?.errorAlerts)
   const errorAlertsSection = await summarizeErrorAlerts(errorAlerts)
+  const media = await summarizeMedia(config?.media, live)
+  if (media.enabled && live && media.serve.enabled && media.serving === false) {
+    blockers.push(`media HTTP server is not listening${media.serverError ? `: ${media.serverError}` : ''}`)
+  }
 
   const ready = !configError && linked && !empty && !notifyError
 
@@ -208,6 +231,7 @@ async function buildStatus(): Promise<StatusReport> {
     },
     notify: notifySection,
     log,
+    media,
     runProcesses,
     live,
     errorAlerts: errorAlertsSection,
@@ -251,6 +275,43 @@ async function summarizeErrorAlerts(errorAlerts: ResolvedErrorAlerts): Promise<S
   }
 }
 
+async function summarizeMedia(
+  raw: Parameters<typeof resolveMedia>[0],
+  live: LiveState | null
+): Promise<MediaSection> {
+  const m = resolveMedia(raw)
+  const section: MediaSection = {
+    enabled: m.enabled,
+    dir: m.dir,
+    baseUrl: m.baseUrl,
+    serve: {
+      enabled: m.serve.enabled,
+      host: m.serve.host,
+      port: m.serve.port,
+      allowCidrs: m.serve.allowCidrs,
+      tokenRequired: m.serve.token !== null,
+    },
+    retentionHours: m.retentionHours,
+    types: m.types,
+  }
+  if (m.enabled) {
+    try {
+      const store = new MediaStore({ media: m, download: async () => { throw new Error('status is read-only') } })
+      const stats = await store.stats()
+      section.files = stats.files
+      section.bytes = stats.bytes
+    } catch {
+      // dir may not exist yet
+    }
+  }
+  if (live?.media) {
+    section.serving = live.media.serving
+    section.address = live.media.address
+    if (live.media.error) section.serverError = live.media.error
+  }
+  return section
+}
+
 function buildLiveState(state: RuntimeState | null): LiveState | null {
   if (!state) return null
   return {
@@ -261,6 +322,7 @@ function buildLiveState(state: RuntimeState | null): LiveState | null {
     lastActivityAt: state.lastActivityAt,
     reconnectAttempts: state.reconnectAttempts,
     idleSec: Math.max(0, Math.round((Date.now() - state.lastActivityAt) / 1000)),
+    media: state.media,
   }
 }
 
@@ -429,6 +491,27 @@ function printHuman(r: StatusReport): void {
       const when = new Date(e.lastTimestamp).toISOString()
       const who = e.chatName ? `${e.chatName} (${e.chatId})` : e.chatId
       console.log(`  Last:     ${when} — ${who}, ${e.messageCount} msg`)
+    }
+  }
+
+  console.log('')
+  console.log('Media (attachments downloaded and served over HTTP):')
+  const md = r.media
+  if (!md.enabled) {
+    console.log('  Mode: disabled (set media.enabled=true to store attachments and put mediaUrl in payloads)')
+  } else {
+    console.log(`  Directory:     ${md.dir}${md.files !== undefined ? `  (${md.files} file(s), ${formatBytes(md.bytes ?? 0)})` : ''}`)
+    console.log(`  Base URL:      ${md.baseUrl}`)
+    console.log(`  Types:         ${md.types.join(', ')}`)
+    console.log(`  Retention:     ${md.retentionHours > 0 ? md.retentionHours + 'h' : 'forever'}`)
+    if (!md.serve.enabled) {
+      console.log('  HTTP server:   disabled (media.serve.enabled=false)')
+    } else {
+      const listen = `${md.serve.host}:${md.serve.port}`
+      const state =
+        md.serving === undefined ? '(run not live)' : md.serving ? `✓ listening on ${md.address ?? listen}` : `✗ not listening${md.serverError ? ` — ${md.serverError}` : ''}`
+      console.log(`  HTTP server:   ${listen} ${state}`)
+      console.log(`  Allowed from:  ${md.serve.allowCidrs.join(', ')}${md.serve.tokenRequired ? '  (+ bearer token)' : ''}`)
     }
   }
 

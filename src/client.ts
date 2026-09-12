@@ -7,15 +7,20 @@ import makeWASocket, {
   WASocket,
   proto,
   jidNormalizedUser,
+  normalizeMessageContent,
+  downloadMediaMessage,
+  extensionForMediaMessage,
   type GroupMetadata as BaileysGroupMetadata,
   type AuthenticationCreds,
+  type WAMessage,
 } from '@whiskeysockets/baileys'
 import type Long from 'long'
 import pino from 'pino'
 import { mkdir, open, rename, rm, chmod } from 'fs/promises'
 import { readFileSync, copyFileSync, existsSync } from 'fs'
-import { randomUUID } from 'crypto'
-import { join, dirname } from 'path'
+import { randomUUID, createHash } from 'crypto'
+import { join, dirname, extname } from 'path'
+import type { Transform } from 'stream'
 import { Boom } from '@hapi/boom'
 import type {
   MonitorConfig,
@@ -41,6 +46,8 @@ import type {
   ContactChangeCallback,
   ReadyCallback,
   ActivityCallback,
+  MediaInfo,
+  MediaKind,
 } from './types.js'
 import { isAllowed, isMuted } from './config.js'
 import { createDedupeCache, type DedupeCache } from './dedupe.js'
@@ -1179,7 +1186,11 @@ export class WhatsAppMonitor {
     }
     const timestamp = Number(msg.messageTimestamp) * 1000
 
-    const { text, type } = this.extractMessageContent(msg.message)
+    // Unwrap ephemeral / view-once / document-with-caption envelopes so the
+    // inner media or text is what gets classified.
+    const content = normalizeMessageContent(msg.message) ?? msg.message
+    const { text, type } = this.extractMessageContent(content)
+    const media = describeMedia(content, chatId, key.id || '')
 
     let chatName: string | undefined
     if (isGroup) {
@@ -1187,7 +1198,7 @@ export class WhatsAppMonitor {
     }
 
     let quotedMessage: MonitorMessage['quotedMessage']
-    const contextInfo = this.getContextInfo(msg.message)
+    const contextInfo = this.getContextInfo(content)
     const own = this.ownUserParts()
     const isMentioned =
       !fromMe && Boolean(contextInfo?.mentionedJid?.some((j) => typeof j === 'string' && own.has(userPart(j))))
@@ -1224,8 +1235,29 @@ export class WhatsAppMonitor {
       isMentioned,
       isReplyToMe,
       quotedMessage,
+      media,
       rawMessage: msg,
     }
+  }
+
+  /**
+   * Decrypt and stream the attachment of a media message. Read-only in
+   * spirit: the only outbound traffic is Baileys' media-retry receipt when
+   * WhatsApp's CDN has already dropped the upload, which asks the sender's
+   * phone to re-upload; nothing is posted to any chat.
+   */
+  async downloadMedia(raw: proto.IWebMessageInfo): Promise<Transform> {
+    const socket = this.socket
+    if (!socket) throw new Error('not connected')
+    return downloadMediaMessage(
+      raw as WAMessage,
+      'stream',
+      {},
+      {
+        reuploadRequest: socket.updateMediaMessage,
+        logger: pino({ level: this.verbose ? 'debug' : 'silent' }),
+      }
+    )
   }
 
   private extractMessageContent(
@@ -1256,7 +1288,8 @@ export class WhatsAppMonitor {
     }
 
     if (message.documentMessage) {
-      return { text: message.documentMessage.fileName || undefined, type: 'document' }
+      const doc = message.documentMessage
+      return { text: doc.caption || doc.fileName || undefined, type: 'document' }
     }
 
     if (message.stickerMessage) {
@@ -1294,7 +1327,95 @@ export class WhatsAppMonitor {
       message.videoMessage?.contextInfo ||
       message.audioMessage?.contextInfo ||
       message.documentMessage?.contextInfo ||
+      message.stickerMessage?.contextInfo ||
       null
     )
   }
+}
+
+/** Stable, URL-safe id for an attachment: hash of chat + message id. */
+export function mediaIdFor(chatId: string, messageId: string): string {
+  return createHash('sha256').update(`${chatId}/${messageId}`).digest('hex').slice(0, 32)
+}
+
+const SAFE_EXT = /^[A-Za-z0-9]{1,8}$/
+
+/**
+ * Metadata WhatsApp ships with a media message, before any download. The
+ * media store fills in status / URL later; without a store, `disabled` is
+ * the final state and consumers still learn filename, mime, size and hash.
+ */
+export function describeMedia(
+  content: proto.IMessage | null | undefined,
+  chatId: string,
+  messageId: string
+): MediaInfo | undefined {
+  if (!content) return undefined
+  let kind: MediaKind
+  let m:
+    | proto.Message.IImageMessage
+    | proto.Message.IVideoMessage
+    | proto.Message.IAudioMessage
+    | proto.Message.IDocumentMessage
+    | proto.Message.IStickerMessage
+  if (content.imageMessage) {
+    kind = 'image'
+    m = content.imageMessage
+  } else if (content.videoMessage) {
+    kind = 'video'
+    m = content.videoMessage
+  } else if (content.audioMessage) {
+    kind = 'audio'
+    m = content.audioMessage
+  } else if (content.documentMessage) {
+    kind = 'document'
+    m = content.documentMessage
+  } else if (content.stickerMessage) {
+    kind = 'sticker'
+    m = content.stickerMessage
+  } else {
+    return undefined
+  }
+
+  const mime = m.mimetype || undefined
+  let ext = ''
+  try {
+    ext = extensionForMediaMessage(content) || ''
+  } catch {
+    ext = ''
+  }
+  const docName = kind === 'document' ? (m as proto.Message.IDocumentMessage).fileName || undefined : undefined
+  if (docName) {
+    const fromName = extname(docName).slice(1)
+    if (SAFE_EXT.test(fromName)) ext = fromName
+  }
+  if (!SAFE_EXT.test(ext)) ext = 'bin'
+  const filename = docName || `${messageId || 'media'}.${ext}`
+
+  const size = m.fileLength != null ? Number(m.fileLength) : undefined
+  const sha = m.fileSha256 && m.fileSha256.length > 0 ? Buffer.from(m.fileSha256).toString('hex') : undefined
+
+  const info: MediaInfo = {
+    mediaId: mediaIdFor(chatId, messageId),
+    mediaType: kind,
+    filename,
+    mime,
+    size: size !== undefined && Number.isFinite(size) ? size : undefined,
+    sha256: sha,
+    mediaStatus: 'disabled',
+  }
+  if (kind === 'document') {
+    const pages = (m as proto.Message.IDocumentMessage).pageCount
+    if (pages) info.pageCount = pages
+  }
+  if (kind === 'image' || kind === 'video' || kind === 'sticker') {
+    const dims = m as proto.Message.IImageMessage
+    if (dims.width) info.width = dims.width
+    if (dims.height) info.height = dims.height
+  }
+  if (kind === 'video' || kind === 'audio') {
+    const seconds = (m as proto.Message.IVideoMessage).seconds
+    if (seconds) info.durationSec = seconds
+  }
+  return info
 }

@@ -1,12 +1,15 @@
 import { readFile, writeFile, mkdir, chmod } from 'fs/promises'
 import { existsSync } from 'fs'
-import { homedir } from 'os'
+import { homedir, networkInterfaces } from 'os'
 import { join, dirname, isAbsolute } from 'path'
 import type {
   ErrorAlertsConfig,
+  MediaConfig,
+  MediaKind,
   MonitorConfig,
   NotifyConfig,
   ResolvedErrorAlerts,
+  ResolvedMedia,
   ResolvedNotify,
 } from './types.js'
 
@@ -34,6 +37,17 @@ const DEFAULT_CONFIG: MonitorConfig = {
   authDir: DEFAULT_AUTH_DIR,
 }
 const DEFAULT_RETRY_BACKOFF_SEC = 5
+const DEFAULT_MEDIA_DIR = join(CONFIG_DIR, 'media')
+const DEFAULT_MEDIA_PORT = 8766
+const DEFAULT_MEDIA_RETENTION_HOURS = 24
+const DEFAULT_MEDIA_MAX_FILE_BYTES = 100 * 1024 * 1024
+const DEFAULT_MEDIA_TYPES: MediaKind[] = ['image', 'video', 'audio', 'document']
+const DEFAULT_MEDIA_DOWNLOAD_TIMEOUT_SEC = 120
+const DEFAULT_MEDIA_CONCURRENCY = 2
+const DEFAULT_MEDIA_FLUSH_WAIT_SEC = 10
+/** Loopback plus Tailscale's CGNAT and ULA ranges — "tailnet-only" without depending on the interface being up at bind time. */
+export const DEFAULT_MEDIA_ALLOW_CIDRS = ['127.0.0.0/8', '::1/128', '100.64.0.0/10', 'fd7a:115c:a1e0::/48']
+const MEDIA_KINDS: MediaKind[] = ['image', 'video', 'audio', 'document', 'sticker']
 
 // config.json may hold webhook keys; keep it owner-only.
 const CONFIG_FILE_MODE = 0o600
@@ -275,6 +289,100 @@ export function resolveErrorAlerts(errorAlerts: ErrorAlertsConfig | undefined): 
   }
 }
 
+function normalizeMedia(input: unknown): MediaConfig | undefined {
+  if (!input || typeof input !== 'object') return undefined
+  const raw = input as Record<string, unknown>
+  const media: MediaConfig = {}
+  const num = (v: unknown, min = 0): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= min ? v : undefined
+
+  if (typeof raw.enabled === 'boolean') media.enabled = raw.enabled
+  if (typeof raw.dir === 'string' && raw.dir.trim() !== '') media.dir = raw.dir.trim()
+  if (typeof raw.baseUrl === 'string' && raw.baseUrl.trim() !== '') {
+    const baseUrl = raw.baseUrl.trim().replace(/\/+$/, '')
+    if (!/^https?:\/\//i.test(baseUrl)) {
+      throw new NotifyConfigError(`media.baseUrl must start with http:// or https:// (got ${JSON.stringify(raw.baseUrl)})`)
+    }
+    media.baseUrl = baseUrl
+  }
+  if (raw.serve && typeof raw.serve === 'object') {
+    const sv = raw.serve as Record<string, unknown>
+    media.serve = {}
+    if (typeof sv.enabled === 'boolean') media.serve.enabled = sv.enabled
+    if (typeof sv.host === 'string' && sv.host.trim() !== '') media.serve.host = sv.host.trim()
+    const port = num(sv.port, 1)
+    if (port !== undefined && port <= 65535) media.serve.port = Math.floor(port)
+    if (Array.isArray(sv.allowCidrs)) {
+      const cidrs = (sv.allowCidrs as unknown[]).filter((c): c is string => typeof c === 'string' && c.trim() !== '')
+      media.serve.allowCidrs = cidrs.map((c) => c.trim())
+    }
+    if (typeof sv.token === 'string' && sv.token.trim() !== '') media.serve.token = sv.token.trim()
+  }
+  const retention = num(raw.retentionHours)
+  if (retention !== undefined) media.retentionHours = retention
+  const maxFile = num(raw.maxFileBytes)
+  if (maxFile !== undefined) media.maxFileBytes = Math.floor(maxFile)
+  if (Array.isArray(raw.types)) {
+    const types = (raw.types as unknown[]).filter((t): t is MediaKind => MEDIA_KINDS.includes(t as MediaKind))
+    media.types = Array.from(new Set(types))
+  }
+  const inline = num(raw.inlineMaxBytes)
+  if (inline !== undefined) media.inlineMaxBytes = Math.floor(inline)
+  const dlTimeout = num(raw.downloadTimeoutSec)
+  if (dlTimeout !== undefined) media.downloadTimeoutSec = dlTimeout
+  const conc = num(raw.concurrency, 1)
+  if (conc !== undefined) media.concurrency = Math.floor(conc)
+  const flushWait = num(raw.flushWaitSec)
+  if (flushWait !== undefined) media.flushWaitSec = flushWait
+
+  return Object.keys(media).length > 0 ? media : undefined
+}
+
+/**
+ * First IPv4 address in Tailscale's CGNAT range (100.64.0.0/10) on any
+ * interface, or null. Used as the default `media.baseUrl` host so a
+ * tailnet peer can fetch without extra config.
+ */
+export function detectTailscaleIPv4(): string | null {
+  try {
+    for (const addrs of Object.values(networkInterfaces())) {
+      for (const a of addrs ?? []) {
+        if (a.family !== 'IPv4' && (a.family as unknown) !== 4) continue
+        const parts = a.address.split('.').map(Number)
+        if (parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return a.address
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null
+}
+
+export function resolveMedia(media: MediaConfig | undefined): ResolvedMedia {
+  const port = media?.serve?.port ?? DEFAULT_MEDIA_PORT
+  const tailscaleIp = detectTailscaleIPv4()
+  const baseUrl = media?.baseUrl ?? `http://${tailscaleIp ?? '127.0.0.1'}:${port}`
+  return {
+    enabled: media?.enabled === true,
+    dir: resolvePath(media?.dir ?? DEFAULT_MEDIA_DIR, CONFIG_DIR),
+    baseUrl,
+    serve: {
+      enabled: media?.serve?.enabled ?? true,
+      host: media?.serve?.host ?? '0.0.0.0',
+      port,
+      allowCidrs: media?.serve?.allowCidrs ?? DEFAULT_MEDIA_ALLOW_CIDRS,
+      token: media?.serve?.token ?? null,
+    },
+    retentionHours: media?.retentionHours ?? DEFAULT_MEDIA_RETENTION_HOURS,
+    maxFileBytes: media?.maxFileBytes ?? DEFAULT_MEDIA_MAX_FILE_BYTES,
+    types: media?.types ?? DEFAULT_MEDIA_TYPES,
+    inlineMaxBytes: media?.inlineMaxBytes ?? 0,
+    downloadTimeoutSec: media?.downloadTimeoutSec ?? DEFAULT_MEDIA_DOWNLOAD_TIMEOUT_SEC,
+    concurrency: media?.concurrency ?? DEFAULT_MEDIA_CONCURRENCY,
+    flushWaitSec: media?.flushWaitSec ?? DEFAULT_MEDIA_FLUSH_WAIT_SEC,
+  }
+}
+
 export async function loadConfig(): Promise<MonitorConfig> {
   if (!existsSync(CONFIG_FILE)) {
     return { ...DEFAULT_CONFIG }
@@ -297,6 +405,7 @@ export async function loadConfig(): Promise<MonitorConfig> {
     authDir: parsed.authDir ?? DEFAULT_AUTH_DIR,
     notify: normalizeNotify(parsed.notify),
     errorAlerts: normalizeErrorAlerts(parsed.errorAlerts),
+    media: normalizeMedia(parsed.media),
   }
 }
 

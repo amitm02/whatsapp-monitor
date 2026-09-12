@@ -14,15 +14,27 @@ export {
   getConfigPath,
   getConfigDir,
   resolveNotify,
+  resolveMedia,
+  detectTailscaleIPv4,
+  DEFAULT_MEDIA_ALLOW_CIDRS,
   NotifyConfigError,
   CONFIG_DIR,
   CONFIG_FILE,
   DEFAULT_AUTH_DIR,
   DEFAULT_NOTIFY_LOG,
 } from './config.js'
+export { MediaStore } from './media-store.js'
+export type { MediaRecord } from './media-store.js'
+export { MediaServer } from './media-server.js'
+export { describeMedia, mediaIdFor } from './client.js'
 export type {
   MonitorConfig,
   NotifyConfig,
+  MediaConfig,
+  ResolvedMedia,
+  MediaInfo,
+  MediaKind,
+  MediaStatus,
   ResolvedNotify,
   ResolvedNotifyWebhook,
   NotificationPayload,

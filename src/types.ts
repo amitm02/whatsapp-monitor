@@ -122,6 +122,64 @@ export type ResolvedNotify =
   | ResolvedNotifyWebhook
   | ResolvedNotifyDisabled
 
+/** Which message types the media store downloads. */
+export type MediaKind = 'image' | 'video' | 'audio' | 'document' | 'sticker'
+
+export interface MediaConfig {
+  /** Master switch. Default false: media is described in payloads but never downloaded or served. */
+  enabled?: boolean
+  /** Where downloaded files and their `.json` sidecars live. Default `~/.whatsapp-monitor/media`. */
+  dir?: string
+  /** Public prefix used to build `mediaUrl`, e.g. `http://my-mac.example-tailnet.ts.net:8766`. Default: the host's Tailscale IPv4 if one is up, else loopback. */
+  baseUrl?: string
+  serve?: {
+    /** Set false to download and keep files without running the HTTP server. Default true. */
+    enabled?: boolean
+    /** Bind address. Default `0.0.0.0` (requests are still filtered by `allowCidrs`). */
+    host?: string
+    /** TCP port. Default 8766. */
+    port?: number
+    /** Client networks allowed to fetch. Default: loopback + the Tailscale ranges (100.64.0.0/10, fd7a:115c:a1e0::/48). */
+    allowCidrs?: string[]
+    /** Optional bearer token (`Authorization: Bearer …` or `X-Media-Token`). Supports `${VAR}`. Default none. */
+    token?: string
+  }
+  /** Hours a downloaded file is kept before the sweeper deletes it. Default 24. 0 = keep forever. */
+  retentionHours?: number
+  /** Skip downloads whose declared size exceeds this many bytes. Default 100 MB. 0 = no limit. */
+  maxFileBytes?: number
+  /** Message types to download. Default image, video, audio, document (not sticker). */
+  types?: MediaKind[]
+  /** Base64 the bytes into `media.inlineData` when the file is at most this big. Default 0 (never). */
+  inlineMaxBytes?: number
+  /** Per-file download timeout. Default 120s. */
+  downloadTimeoutSec?: number
+  /** Parallel downloads. Default 2. */
+  concurrency?: number
+  /** At flush time, wait up to this long for this batch's still-running downloads before dispatching. Default 10s. 0 = never wait. */
+  flushWaitSec?: number
+}
+
+export interface ResolvedMedia {
+  enabled: boolean
+  dir: string
+  baseUrl: string
+  serve: {
+    enabled: boolean
+    host: string
+    port: number
+    allowCidrs: string[]
+    token: string | null
+  }
+  retentionHours: number
+  maxFileBytes: number
+  types: MediaKind[]
+  inlineMaxBytes: number
+  downloadTimeoutSec: number
+  concurrency: number
+  flushWaitSec: number
+}
+
 export interface MonitorConfig {
   allowedGroups: string[]
   allowedContacts: string[]
@@ -138,6 +196,7 @@ export interface MonitorConfig {
   authDir: string
   notify?: NotifyConfig
   errorAlerts?: ErrorAlertsConfig
+  media?: MediaConfig
 }
 
 export interface NotificationPayload {
@@ -152,6 +211,8 @@ export interface NotificationPayload {
   senderCount: number
   /** How many of `messages` were sent by the linked account itself (`fromMe: true`). */
   ownMessageCount: number
+  /** How many of `messages` carry a `media` block (an attachment of any status). */
+  mediaCount: number
   /** Set when the body was shrunk to fit `notify.maxBodyBytes` (text shortened and/or oldest messages dropped). */
   truncated?: boolean
   /** Oldest messages removed to fit `maxBodyBytes`. `messageCount` still reports the original count. */
@@ -218,7 +279,50 @@ export interface MonitorMessage {
   /** `text` was shortened to fit `notify.maxBodyBytes`. */
   textTruncated?: boolean
   quotedMessage?: QuotedMessage
+  /** Present on image/video/audio/document/sticker messages. See `MediaInfo`. */
+  media?: MediaInfo
   rawMessage?: unknown
+}
+
+/**
+ * Lifecycle of an attachment in the media store.
+ * - `ready`: bytes are on disk; `mediaUrl` / `localPath` serve them.
+ * - `pending`: download still running when the batch was dispatched; the URL is
+ *   already final, retry it shortly.
+ * - `failed`: download errored (`mediaError` says why). WhatsApp may have
+ *   expired the upload; ask the owner to re-open it on the phone.
+ * - `skipped`: not downloaded by policy (type not enabled, or over `maxFileBytes`).
+ * - `disabled`: the media store is off; only the metadata is available.
+ * - `expired`: retention window passed and the file was deleted.
+ * - `missing`: unknown id (HTTP answers only).
+ */
+export type MediaStatus = 'ready' | 'pending' | 'failed' | 'skipped' | 'disabled' | 'expired' | 'missing'
+
+export interface MediaInfo {
+  /** Stable id derived from chat + message id; the path segment in `mediaUrl`. */
+  mediaId: string
+  mediaType: MediaKind
+  /** Original file name for documents; `<messageId>.<ext>` otherwise. */
+  filename: string
+  mime?: string
+  /** Declared size from WhatsApp until downloaded, then the actual byte count. */
+  size?: number
+  /** Hex SHA-256 of the plaintext file (declared by WhatsApp, verified after download). */
+  sha256?: string
+  pageCount?: number
+  width?: number
+  height?: number
+  durationSec?: number
+  mediaStatus: MediaStatus
+  /** `<baseUrl>/media/<mediaId>` — fetchable over the tailnet while `ready`. */
+  mediaUrl?: string
+  /** Absolute path on the host running the monitor. */
+  localPath?: string
+  /** Unix ms when the sweeper will delete the file (absent when retention is off). */
+  expiresAt?: number
+  mediaError?: string
+  /** Base64 file bytes, only when the file is at most `media.inlineMaxBytes`. */
+  inlineData?: string
 }
 
 export interface QuotedMessage {

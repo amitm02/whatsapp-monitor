@@ -385,6 +385,36 @@ This fires a synthetic error alert through the pipeline (bypassing throttle). A 
 
 **Crash detection is separate.** In-process error alerts can't detect the service process crashing — by definition there's no one to send from. For that you need an external watchdog. See [External watchdog](#external-watchdog-for-crash-detection) below.
 
+### Step 4.6 — Store attachments and serve them over Tailscale (optional, recommended for school/work groups)
+
+Without this, a PDF or photo reaches the agent as metadata only (`media.mediaStatus: "disabled"`). Ask the user whether their agent should be able to open attachments. If yes and the agent's machine is on the same tailnet as the monitor host:
+
+```bash
+# 1. Find the host's MagicDNS name (or Tailscale IP) on the machine running the monitor.
+tailscale status --self | head -1     # macOS app: /Applications/Tailscale.app/Contents/MacOS/Tailscale status --self
+```
+
+2. Add to `~/.whatsapp-monitor/config.json` (top level, next to `notify`):
+
+```json
+"media": {
+  "enabled": true,
+  "baseUrl": "http://<host>.<tailnet>.ts.net:8766"
+}
+```
+
+3. Restart the service (Step 5), then verify from the **agent's** machine:
+
+```bash
+curl -fsS http://<host>.<tailnet>.ts.net:8766/health
+```
+
+Expected: `{"ok":true,"files":0,"bytes":0,"pending":0,...}`. A 403 means the client is not in `media.serve.allowCidrs`; a connection refused means the server is not up — check `whatsapp-monitor status` on the host (it shows "HTTP server: ... ✓ listening" or the bind error).
+
+4. Tell the consuming agent how to use it (the payload-contract prompt in Example E already includes the `media` rules). Files live 24 h by default; the agent should fetch when the batch arrives, or use `GET /media?limit=50` to find a recent file by name.
+
+Defaults are conservative: only loopback and Tailscale clients are served, stickers are not stored, files over 100 MB are skipped, and text batches never wait more than 10 s for a slow download. See the config reference for `media.*`.
+
 ### Step 5 — Run the service under a process manager
 
 `whatsapp-monitor run` is a foreground process. If the user runs it in a shell, it dies when the shell closes. **Always** walk them through a process manager.
@@ -481,6 +511,10 @@ whatsapp-monitor notify test
 
 Fires one synthetic payload through the configured notifier (`notify.command` or `notify.kind`). Use to verify wiring. In webhook mode it reports the HTTP status and response body preview.
 
+### `media list` / `media show <id>` / `media sweep`
+
+Inspect the attachment store: recent records with their URLs, one record in full (local path, status, error), or delete expired files now. `status` shows the store size and whether the live `run` has the HTTP server listening.
+
 ### Other commands
 
 | Command | Purpose |
@@ -563,6 +597,15 @@ Setting both `command` and `kind` is a config error — the loader rejects it wi
 | `notify.skipBatchWhen` | `{}` | `{ "onlyOwnMessages": true }` skips batches that are only the user's own messages; `{ "noText": true }` skips batches of reactions/stickers/media without text. Skipped batches are not logged. |
 | `notify.maxBodyBytes` | `0` (unlimited) | Cap on the dispatched body. Text is shortened, then oldest messages dropped; payload gets `truncated`, `droppedMessageCount`, messages `textTruncated`. The JSONL log keeps the full payload. Use ~3900 for consumers that truncate at 4000 chars. |
 | `notify.retries` / `retryBackoffSec` | `0` / `5` | Webhook mode only. Retry after network error, timeout, 429 or 5xx with doubling backoff; `deliveryId` is identical on every attempt. |
+| `media.enabled` | `false` | Download attachments (image/video/audio/document) as they arrive, keep them under `media.dir`, and put a `mediaUrl` in each message's `media` block. Off: the `media` block still carries filename/mime/size/sha256 with `mediaStatus: "disabled"`. |
+| `media.baseUrl` | `http://<tailscale-ip>:8766` | Prefix for `mediaUrl`. Set it to the host's MagicDNS name (e.g. `http://my-mac.example-tailnet.ts.net:8766`) so URLs stay stable. |
+| `media.dir` | `~/.whatsapp-monitor/media` | Files `<mediaId>.<ext>` plus `<mediaId>.json` records. |
+| `media.serve.host` / `port` | `0.0.0.0` / `8766` | HTTP server bind. Clients outside `media.serve.allowCidrs` (default loopback + Tailscale `100.64.0.0/10`) get 403. `media.serve.token` adds an optional bearer token (`${VAR}` ok). `media.serve.enabled: false` downloads without serving. |
+| `media.retentionHours` | `24` | Files older than this are deleted; the URL then answers `410 expired` with filename + message id. `0` = keep forever. |
+| `media.maxFileBytes` | `104857600` | Larger files are `skipped`. `0` = unlimited. |
+| `media.types` | `["image","video","audio","document"]` | Add `"sticker"` to store stickers too. |
+| `media.inlineMaxBytes` | `0` | Base64 the bytes into `media.inlineData` for files up to this size. Leave 0 for webhook consumers with body limits. |
+| `media.flushWaitSec` | `10` | A flush waits at most this long for the batch's in-flight downloads; then dispatches with `pending`. |
 | `errorAlerts.command` | _(none)_ | Shell command invoked via `sh -c` when a service issue fires. Receives error-alert JSON on stdin and `WAM_ERROR_ALERT_KIND` / `WAM_ERROR_ALERT_MESSAGE` / `WAM_ERROR_ALERT_TIMESTAMP` env vars. Setting this enables error alerts; leaving it unset disables the pipeline entirely. |
 | `errorAlerts.throttleSec` | `900` | Per-kind throttle window (seconds). Same-kind alerts within this window append to the log but don't run the shell command. |
 | `errorAlerts.timeoutSec` | `60` | Hard cap on child runtime. SIGTERM → 2s grace → SIGKILL. `0` disables. |
@@ -624,6 +667,8 @@ The notifier produces a JSON payload with this shape for every batched dispatch:
   ]
 }
 ```
+
+Attachments: every image/video/audio/document/sticker message carries a `media` block — `mediaId`, `mediaType`, `filename`, `mime`, `size`, `sha256`, `pageCount`/`width`/`height`/`durationSec` when known, and `mediaStatus`. With `media.enabled: true` the file is downloaded on arrival and the block gains `mediaUrl` (`<baseUrl>/media/<mediaId>`, tailnet-only), `localPath` and `expiresAt`; `mediaStatus` is `ready` (fetch it), `pending` (same URL, retry in a few seconds), `failed` (`mediaError` says why), `skipped` (type/size policy), `disabled` (store off) or `expired`. The bytes never ride inside the payload. Top-level `mediaCount` counts messages with a `media` block. The server also offers `GET /media/<id>/meta`, `GET /media?limit=50` and `GET /health`.
 
 Per-message extras: `fromMe` is true for messages the linked account sent itself (any device); those also carry `senderName: "Me"` / `"Me (<push name>)"` and are counted in the top-level `ownMessageCount`. `isMentioned` (user @-mentioned) and `isReplyToMe` (quotes a message the user sent) are the strongest "about me" signals in groups. `deliveryId` is stable per batch and repeats on webhook retries. `truncated` / `textTruncated` / `droppedMessageCount` appear only when `notify.maxBodyBytes` forced the body to shrink. When briefing an agent, tell it that `Me` messages are the user's own words — they are context, not something to react to. `chatIdAlt` / `senderAlt` appear when WhatsApp exposed the other address form of that party (`<id>@lid` vs. phone-number JID). `rawMessage` (the full Baileys proto) is only present with `notify.includeRaw: true`.
 
@@ -748,7 +793,13 @@ You receive WhatsApp activity from my personal account as JSON. Each payload is 
   have the whole conversation in that case.
 - messages[].type may be text, image, video, audio, document, sticker, reaction,
   poll, location, contact. Non-text types usually have no text; images and videos
-  may carry a caption in text.
+  may carry a caption in text; documents carry their file name in text.
+- messages[].media describes an attachment (filename, mime, size, sha256). If
+  media.mediaStatus === "ready", GET media.mediaUrl to read the file — it is served
+  on our private network. "pending" means the same URL works in a few seconds.
+  "failed" / "skipped" / "disabled" / "expired" mean the bytes are unavailable: if you
+  need the file, tell me the filename and message id so I can re-share it. Never
+  guess at the contents of a file you did not fetch.
 - quotedMessage, when present, is the message being replied to.
 - chatIdAlt / senderAlt are alternate ids for the same party; ignore them.
 - Timestamps are Unix milliseconds.
@@ -995,6 +1046,14 @@ Add those to `~/.bashrc` (or equivalent) if the shell doesn't set them by defaul
 
 WhatsApp increasingly addresses users by an opaque `<id>@lid` instead of their phone-number JID. The monitor resolves LIDs to phone-number JIDs whenever Baileys knows the mapping, and the allowlist matches either form — but a mapping isn't always available. Run `whatsapp-monitor messages -a`, have the contact send a message, and read the `DM:` line: it prints `phone-JID / <id>@lid` when both are known, or just the `@lid` form. Allowlist whatever form arrives (`config add <id>@lid` is not accepted by the CLI validator; add it to `allowedContacts` in the config file by hand).
 
+### Agent can't fetch a `mediaUrl`
+
+- `mediaStatus` in the payload was not `ready`: `pending` → retry the same URL; `failed` → see `mediaError` (WhatsApp sometimes expires an upload before we fetch it — the user re-opening the file on the phone makes the sender's device re-upload it; a redelivery gets the same `mediaId`); `disabled` → `media.enabled` is false on the host; `skipped` → type or size policy; `expired` → older than `media.retentionHours`.
+- HTTP 403 → the client's address is not in `media.serve.allowCidrs`. Check that the request goes over Tailscale (source `100.x.y.z`), not a LAN or public IP.
+- Connection refused → server not listening. `whatsapp-monitor status` on the host prints the bind error (port in use, etc.); `run` retries the bind every 30 s.
+- 401 → `media.serve.token` is set; send `Authorization: Bearer <token>`.
+- Wrong host in the URL → set `media.baseUrl` explicitly; the auto-detected value is the first Tailscale IPv4, which changes if the node is re-added.
+
 ### `notify test` exits non-zero
 
 The `[fail]` line names the failing step. In order of what it might be:
@@ -1055,7 +1114,7 @@ systemctl --user daemon-reload
 npm uninstall -g whatsapp-monitor
 
 # 4. Remove state (optional — this wipes the linked auth, allowlist, logs,
-#    and behavior.md; full re-onboarding required after this).
+#    downloaded attachments, and behavior.md; full re-onboarding required after this).
 rm -rf ~/.whatsapp-monitor
 ```
 
@@ -1078,6 +1137,7 @@ The `rm -rf ~/.whatsapp-monitor` step is intentionally separate — users who pl
 - The CLI has **no send capability**. No code path in this tool can post a message to WhatsApp. If the agent wants to reply to someone, it must do so through a different channel (e.g. `@openclaw/whatsapp` on a separate bot number, email, SMS).
 - The notifier — `notify.command` (shell) or `notify.kind: "openclaw-agent"` (spawns `openclaw` directly) — runs as the user owning the service process with that user's full privileges. `command` mode has full shell access; `openclaw-agent` mode passes the behavior brief and message payload into the configured agent. Either way, the config file is user-owned; treat changes to it like changes to any other user script.
 - The JSONL log (`notifications.jsonl`) contains full message text. Treat it as sensitive.
+- With `media.enabled`, downloaded attachments sit in `media.dir` (mode 0600, 24 h by default) and are served over HTTP to loopback and Tailscale clients only. The URLs carry no secret; the tailnet is the boundary. Set `media.serve.token` if the tailnet is shared with people who should not see the user's files.
 - `config.json` may hold webhook keys. The CLI writes it with mode `0600`; prefer `${VAR}` references resolved from the service manager's environment over inlined secrets.
 
 ## Prerequisites

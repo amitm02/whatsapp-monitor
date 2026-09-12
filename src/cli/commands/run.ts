@@ -4,7 +4,18 @@ import { createClient } from '../utils.js'
 import { Notifier } from '../../notifier.js'
 import { Dispatcher, type DispatchResult } from '../../dispatcher.js'
 import type { NotificationPayload } from '../../types.js'
-import { resolveNotify, resolveErrorAlerts, getConfigDir, hasExistingAuth, hasAllowlist, disabledNotify } from '../../config.js'
+import {
+  resolveNotify,
+  resolveErrorAlerts,
+  resolveMedia,
+  getConfigDir,
+  hasExistingAuth,
+  hasAllowlist,
+  disabledNotify,
+} from '../../config.js'
+import { MediaStore } from '../../media-store.js'
+import { MediaServer } from '../../media-server.js'
+import type { RuntimeState } from '../../runtime-state.js'
 import { acquireLock } from '../../lockfile.js'
 import { writeRuntimeState, clearRuntimeState } from '../../runtime-state.js'
 import { ErrorAlerter, defaultErrorAlertStatePath } from '../../error-alerts.js'
@@ -131,6 +142,41 @@ export const runCommand = new Command('run')
     )
     logInfo(`notify timeout: ${notifyResolved.timeoutSec === 0 ? 'disabled' : notifyResolved.timeoutSec + 's'}`)
 
+    // Media store: downloads attachments as they arrive and serves them over
+    // HTTP (tailnet-only by default) so consumers get a `mediaUrl` instead of
+    // bytes in the webhook body. Off unless `media.enabled` is set.
+    const mediaResolved = resolveMedia(config.media)
+    let mediaStore: MediaStore | null = null
+    let mediaServer: MediaServer | null = null
+    let mediaServerError: string | undefined
+    if (mediaResolved.enabled) {
+      mediaStore = new MediaStore({
+        media: mediaResolved,
+        download: (raw) => client.downloadMedia(raw),
+        onInfo: logInfo,
+        onWarning: (msg) => console.error(`[warn] ${msg}`),
+      })
+      logInfo(
+        `media: enabled dir=${mediaResolved.dir} types=[${mediaResolved.types.join(', ')}] retention=${mediaResolved.retentionHours > 0 ? mediaResolved.retentionHours + 'h' : 'forever'} maxFile=${mediaResolved.maxFileBytes > 0 ? mediaResolved.maxFileBytes + ' bytes' : 'unlimited'} inline<=${mediaResolved.inlineMaxBytes} flushWait=${mediaResolved.flushWaitSec}s`
+      )
+      logInfo(`media: baseUrl=${mediaResolved.baseUrl}${config.media?.baseUrl ? '' : ' (auto-detected; set media.baseUrl to pin it)'}`)
+      if (mediaResolved.serve.enabled) {
+        logInfo(
+          `media: serving on ${mediaResolved.serve.host}:${mediaResolved.serve.port} allow=[${mediaResolved.serve.allowCidrs.join(', ')}]${mediaResolved.serve.token ? ' token=required' : ''}`
+        )
+        mediaServer = new MediaServer({
+          media: mediaResolved,
+          store: mediaStore,
+          onInfo: logInfo,
+          onWarning: (msg) => console.error(`[warn] ${msg}`),
+        })
+      } else {
+        logInfo('media: HTTP server disabled (media.serve.enabled=false); files are only available via localPath')
+      }
+    } else {
+      logInfo('media: disabled (set media.enabled=true to download attachments and serve them over HTTP)')
+    }
+
     const errorAlertsResolved = resolveErrorAlerts(config.errorAlerts)
     const errorAlerter = new ErrorAlerter({
       errorAlerts: errorAlertsResolved,
@@ -168,7 +214,12 @@ export const runCommand = new Command('run')
       groupMinIntervalSec: notifyResolved.groupMinIntervalSec,
       maxBufferedPerChat: notifyResolved.maxBufferedPerChat,
       dispatch: async (payload) => {
-        const bytes = Buffer.byteLength(JSON.stringify(payload), 'utf-8')
+        // Give this batch's attachments a bounded chance to finish so the
+        // payload carries `ready` instead of `pending`; never block on them.
+        if (mediaStore && payload.mediaCount > 0) {
+          await mediaStore.waitFor(payload.messages, mediaResolved.flushWaitSec * 1000)
+        }
+        const bytes = Buffer.byteLength(JSON.stringify(stripRawForSize(payload)), 'utf-8')
         const label = payload.chatName ? `"${payload.chatName}" (${payload.chatId})` : payload.chatId
         const skipReason = batchSkipReason(payload, notifyResolved.skipBatchWhen)
         if (skipReason) {
@@ -176,7 +227,7 @@ export const runCommand = new Command('run')
           return
         }
         logInfo(
-          `flushed batch chat=${label} msgs=${payload.messageCount} senders=${payload.senderCount} own=${payload.ownMessageCount} bytes=${bytes} id=${payload.deliveryId.slice(0, 8)}`
+          `flushed batch chat=${label} msgs=${payload.messageCount} senders=${payload.senderCount} own=${payload.ownMessageCount} media=${payload.mediaCount} bytes=${bytes} id=${payload.deliveryId.slice(0, 8)}`
         )
         const result = await dispatcher.dispatch(payload)
         if (result) {
@@ -228,6 +279,16 @@ export const runCommand = new Command('run')
 
     const startedAt = Date.now()
     const syncRuntimeState = () => {
+      const media: RuntimeState['media'] = mediaResolved.enabled
+        ? {
+            enabled: true,
+            dir: mediaResolved.dir,
+            baseUrl: mediaResolved.baseUrl,
+            serving: Boolean(mediaServer?.listening),
+            address: mediaServer?.address() ?? null,
+            error: mediaServerError,
+          }
+        : { enabled: false, dir: mediaResolved.dir, baseUrl: mediaResolved.baseUrl, serving: false, address: null }
       writeRuntimeState(runtimeStatePath, {
         pid: process.pid,
         startedAt,
@@ -235,9 +296,30 @@ export const runCommand = new Command('run')
         connectionState: client.getConnectionState(),
         lastActivityAt: client.getLastActivityAt(),
         reconnectAttempts: client.getReconnectAttempts(),
+        media,
       })
     }
     syncRuntimeState()
+
+    // Bring the media server up. A bind failure (port taken, address not
+    // yet assigned) is retried every 30s rather than taking the monitor down.
+    let mediaServerRetry: NodeJS.Timeout | null = null
+    const startMediaServer = async () => {
+      if (!mediaServer || mediaServer.listening) return
+      try {
+        const addr = await mediaServer.start()
+        mediaServerError = undefined
+        logInfo(`media: HTTP server listening on ${addr}; try: curl ${mediaResolved.baseUrl}/health`)
+      } catch (err) {
+        mediaServerError = formatError(err)
+        console.error(`[warn] media: HTTP server failed to bind ${mediaResolved.serve.host}:${mediaResolved.serve.port}: ${mediaServerError} — retrying in 30s`)
+        mediaServerRetry = setTimeout(() => void startMediaServer(), 30_000)
+        mediaServerRetry.unref?.()
+      }
+      syncRuntimeState()
+    }
+    if (mediaStore) mediaStore.start()
+    await startMediaServer()
 
     // Track time in non-connected state for the extendedDisconnect error alert.
     // We start "connected" optimistically because a freshly-started service
@@ -283,7 +365,8 @@ export const runCommand = new Command('run')
         logDebug(`skipping own message ${msg.id} in ${msg.chatId} (skipOwnMessages)`)
         return
       }
-      logDebug(`message ${msg.id} in ${msg.chatId}${msg.fromMe ? ' (fromMe)' : ''}`)
+      logDebug(`message ${msg.id} in ${msg.chatId}${msg.fromMe ? ' (fromMe)' : ''}${msg.media ? ` media=${msg.media.mediaType}` : ''}`)
+      if (msg.media) mediaStore?.enqueue(msg)
       notifier.push(msg)
     })
 
@@ -339,11 +422,18 @@ export const runCommand = new Command('run')
       shuttingDown = true
       logInfo(`received ${signal}, shutting down`)
       clearInterval(heartbeat)
+      if (mediaServerRetry) clearTimeout(mediaServerRetry)
       try {
         await notifier.close()
         await dispatcher.shutdown({ drainTimeoutMs: 5000 })
       } catch (err) {
         console.error(`[warn] error during flush: ${formatError(err)}`)
+      }
+      try {
+        await mediaServer?.close()
+        await mediaStore?.close()
+      } catch (err) {
+        console.error(`[warn] error during media shutdown: ${formatError(err)}`)
       }
       try {
         await client.disconnect()
@@ -424,12 +514,21 @@ function batchSkipReason(
     return 'onlyOwnMessages'
   }
   if (rules.noText) {
-    const noSignal = payload.messages.every(
-      (m) => m.type === 'reaction' || m.type === 'sticker' || !m.text || m.text.trim() === ''
-    )
+    const noSignal = payload.messages.every((m) => {
+      if (m.type === 'reaction') return true
+      // A stored (or in-flight) attachment is signal even without a caption:
+      // the consumer can fetch it via mediaUrl.
+      if (m.media && (m.media.mediaStatus === 'ready' || m.media.mediaStatus === 'pending')) return false
+      return m.type === 'sticker' || !m.text || m.text.trim() === ''
+    })
     if (noSignal) return 'noText'
   }
   return null
+}
+
+/** Size estimate for the log line without the Baileys proto inflating it. */
+function stripRawForSize(payload: NotificationPayload): NotificationPayload {
+  return { ...payload, messages: payload.messages.map(({ rawMessage: _raw, ...rest }) => rest as NotificationPayload['messages'][number]) }
 }
 
 function formatError(err: unknown): string {

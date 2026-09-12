@@ -156,14 +156,31 @@ Non-zero exits are logged to stderr but don't crash the service. Invocations for
   "messages": [
     { "id": "...", "sender": "...", "senderName": "Mom", "text": "...", "timestamp": 1713300000000, "type": "text", "upsertType": "notify", "chatId": "1234567890@g.us", "isGroup": true, "fromMe": false, "isMentioned": true, "isReplyToMe": false },
     { "id": "...", "sender": "<your jid>", "senderName": "Me (Dana)", "text": "...", "timestamp": 1713300060000, "type": "text", "upsertType": "notify", "chatId": "1234567890@g.us", "isGroup": true, "fromMe": true, "isMentioned": false, "isReplyToMe": false },
-    // ...
-  ]
+    { "id": "...", "sender": "...", "senderName": "Sharon", "text": "weekly-plan.pdf", "timestamp": 1713300120000, "type": "document", "upsertType": "notify", "chatId": "1234567890@g.us", "isGroup": true, "fromMe": false, "isMentioned": false, "isReplyToMe": false,
+      "media": {                          // present on image/video/audio/document/sticker messages
+        "mediaId": "38f30072e967b3c8a27245ce7cf0b59c",
+        "mediaType": "document",
+        "filename": "weekly-plan.pdf",
+        "mime": "application/pdf",
+        "size": 184320,
+        "sha256": "4c354d8c…",
+        "pageCount": 2,
+        "mediaStatus": "ready",           // ready | pending | failed | skipped | disabled | expired
+        "mediaUrl": "http://my-mac.example-tailnet.ts.net:8766/media/38f30072e967b3c8a27245ce7cf0b59c",
+        "localPath": "/Users/you/.whatsapp-monitor/media/38f30072e967b3c8a27245ce7cf0b59c.pdf",
+        "expiresAt": 1713386400000
+      }
+    }
+  ],
+  "mediaCount": 1
 }
 ```
 
 `isMentioned` is true when you are @-mentioned; `isReplyToMe` when the message quotes something you sent. In groups those two carry most of the "is this about me" signal. When a body had to be shrunk, `truncated: true` is set, shortened messages carry `textTruncated: true`, and `droppedMessageCount` says how many of the oldest messages were left out (`messageCount` keeps the original count).
 
 When `quietPeriodSec: 0`, the same shape is emitted with `messageCount: 1` per message — consumers don't need to branch on two shapes.
+
+Attachments never travel inside the payload. Every image, video, audio, document or sticker message carries a `media` block with what WhatsApp declared (`filename`, `mime`, `size`, `sha256`, dimensions or page count). With the [media store](#attachments-media-store) enabled, the file is downloaded on arrival and the block also gets a `mediaUrl` on your tailnet plus `localPath` on the host; `mediaStatus` says whether the bytes are there (`ready`), still downloading (`pending`, same URL, retry shortly), or not coming (`failed` with `mediaError`, `skipped` by policy, `disabled` when the store is off). `mediaCount` at the top level counts messages with a `media` block.
 
 `fromMe` marks messages the linked account sent itself (from the phone or another linked device). Those are also labelled `senderName: "Me"` (or `"Me (<push name>)"`) and counted in `ownMessageCount`, so an agent reading the payload as context can't mistake your words for a contact's. Set `notify.skipOwnMessages: true` to drop them before batching instead. Messages may also carry `chatIdAlt` / `senderAlt` with the other address form of the same party (WhatsApp's `@lid` id vs. the phone-number JID). The raw Baileys proto is **not** included unless `notify.includeRaw: true`.
 
@@ -189,7 +206,13 @@ You receive WhatsApp activity from my personal account as JSON. Each payload is 
   have the whole conversation in that case.
 - messages[].type may be text, image, video, audio, document, sticker, reaction,
   poll, location, contact. Non-text types usually have no text; images and videos
-  may carry a caption in text.
+  may carry a caption in text; documents carry their file name in text.
+- messages[].media describes an attachment: filename, mime, size, sha256, mediaType.
+  If media.mediaStatus === "ready", GET media.mediaUrl to fetch the bytes (it is on
+  our private network, not the public internet). "pending" means the same URL will
+  work in a few seconds. "failed", "skipped", "disabled" or "expired" mean the bytes
+  are not available; if you need the file, tell me the filename and message id so I
+  can re-share it. Never assume file contents you have not fetched.
 - quotedMessage, when present, is the message being replied to.
 - chatIdAlt / senderAlt are alternate ids for the same party; ignore them.
 - Timestamps are Unix milliseconds.
@@ -250,6 +273,62 @@ whatsapp-monitor config unmute 1234567890-1500000000@g.us
 ```
 
 Set `"respectPhoneMute": true` at the top level to also drop any chat you have muted in WhatsApp itself; the mute state is synced from the phone, so muting on the phone is enough.
+
+### Attachments (media store)
+
+By default a PDF or photo in a monitored chat shows up as metadata only. Turn on the media store and the file is downloaded as it arrives, kept under `~/.whatsapp-monitor/media` for 24 hours, and served by a small HTTP server that only answers loopback and Tailscale addresses. The payload then carries a `mediaUrl` the consumer can `GET` from any machine on your tailnet — no bytes in the webhook body, no base64, no digging through WhatsApp's own cache.
+
+```json
+"media": {
+  "enabled": true,
+  "baseUrl": "http://my-mac.example-tailnet.ts.net:8766"
+}
+```
+
+That is the whole setup for the common case. What happens:
+
+1. A media message arrives. Its `media` block is filled from the WhatsApp metadata and marked `pending`; the download starts immediately (two in parallel, 120 s timeout each).
+2. The batch flushes after the usual quiet period. If a download in the batch is still running, the flush waits up to `flushWaitSec` (10 s) for it, then dispatches with whatever status it reached. Text is never held hostage by a slow file.
+3. The consumer reads `media.mediaStatus`. `ready` → fetch `mediaUrl`. `pending` → the URL is already final, fetch it a little later. `failed` / `skipped` / `expired` → ask the owner to re-share.
+4. After `retentionHours` the file is deleted; the URL then answers `410 { "mediaStatus": "expired" }` with the filename and message id, so the consumer can still say *which* file it needs.
+
+The HTTP surface:
+
+| Route | Returns |
+|---|---|
+| `GET /media/<mediaId>` | The bytes with `Content-Type`, `Content-Disposition` (UTF-8 filename), `X-Content-Sha256`, `X-Message-Id`, `X-Chat-Id`. Otherwise JSON `{ mediaStatus }`: `404 missing`, `404 pending`, `410 expired`, `502 failed`. |
+| `GET /media/<mediaId>/meta` | The stored record (chat, sender, timestamp, filename, mime, size, sha256, status). |
+| `GET /media?limit=50` | Recent records, newest first — a pull API for "catch me up on that PDF". |
+| `GET /health` | `{ ok, files, bytes, pending, baseUrl, retentionHours }`. |
+
+Access control: the server binds `0.0.0.0:8766` but refuses any client outside `serve.allowCidrs`, which defaults to loopback plus Tailscale's `100.64.0.0/10` and `fd7a:115c:a1e0::/48`. Bind to your Tailscale IP instead (`"serve": { "host": "100.x.y.z" }`) if you prefer not to listen on other interfaces at all, or add `"serve": { "token": "${WAM_MEDIA_TOKEN}" }` to require `Authorization: Bearer …`. URLs carry no secrets, so expiry plus the tailnet-only bind is the protection. Nothing here sends anything to WhatsApp; the only extra outbound traffic is Baileys' media-retry receipt when WhatsApp's CDN has already dropped an upload, which asks the sender's phone to re-upload it.
+
+`media` reference (all under the top-level `media` key):
+
+| Field | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Download and serve attachments. Off: payloads still get the `media` metadata block with `mediaStatus: "disabled"`. |
+| `dir` | `~/.whatsapp-monitor/media` | Files (`<mediaId>.<ext>`, mode 0600) and their `<mediaId>.json` records. |
+| `baseUrl` | `http://<tailscale-ip>:<port>` | Prefix for `mediaUrl`. Auto-detected from the first `100.64.0.0/10` interface, loopback if none; set it to your MagicDNS name to make URLs stable. |
+| `serve.enabled` | `true` | `false` keeps downloading but runs no HTTP server (consumers use `localPath`). |
+| `serve.host` / `serve.port` | `0.0.0.0` / `8766` | Bind address. A bind failure is retried every 30 s and shown in `status`. |
+| `serve.allowCidrs` | loopback + Tailscale | Client networks allowed to fetch. Everything else gets 403. |
+| `serve.token` | _(none)_ | Optional bearer token; `${VAR}` expanded from the environment. |
+| `retentionHours` | `24` | Delete files this old (sweep every 10 min, also `media sweep`). `0` keeps them forever. |
+| `maxFileBytes` | `104857600` (100 MB) | Larger declared sizes are `skipped`; a download that grows past the cap is aborted. `0` = no limit. |
+| `types` | `["image","video","audio","document"]` | Which message types to download. Add `"sticker"` if you want those too. |
+| `inlineMaxBytes` | `0` | Also base64 the bytes into `media.inlineData` when the file is at most this size. Keep it well under any webhook body limit; `maxBodyBytes` drops `inlineData` first when shrinking. |
+| `downloadTimeoutSec` | `120` | Per-file download timeout. |
+| `concurrency` | `2` | Parallel downloads. |
+| `flushWaitSec` | `10` | Max time a flush waits for this batch's in-flight downloads. `0` never waits. |
+
+Operator commands: `whatsapp-monitor media list` (recent records with URLs), `media show <mediaId>`, `media sweep`. `status` reports the store size and whether the live `run` process has the server listening.
+
+From the consumer's side, on any tailnet machine:
+
+```bash
+curl -fsS http://my-mac.example-tailnet.ts.net:8766/media/38f30072e967b3c8a27245ce7cf0b59c -o weekly-plan.pdf
+```
 
 ### Recipes
 
@@ -358,6 +437,7 @@ pm2 save
 | `whatsapp-monitor run` | Persistent listener. The primary mode. |
 | `whatsapp-monitor status [--json]` | Readiness and live-state probe. Exits 1 if not ready. |
 | `whatsapp-monitor notify test` | Run the configured notifier once with a synthetic payload. |
+| `whatsapp-monitor media list\|show <id>\|sweep` | Inspect the attachment store (see [Attachments](#attachments-media-store)). |
 | `whatsapp-monitor link` | Link WhatsApp account (QR or pairing code). |
 | `whatsapp-monitor groups` | List available groups with their IDs. |
 | `whatsapp-monitor config add/remove/list` | Manage the allowlist. |
@@ -396,6 +476,10 @@ Stored at `~/.whatsapp-monitor/config.json`:
     "behaviorFile": "~/.whatsapp-monitor/behavior.md",
     "quietPeriodSec": 30,
     "timeoutSec": 120
+  },
+  "media": {
+    "enabled": true,
+    "baseUrl": "http://your-mac.tailXXXX.ts.net:8766"
   }
 }
 ```
@@ -464,6 +548,13 @@ interface MonitorMessage {
   senderAlt?: string   // same, for the sender
   textTruncated?: boolean // text shortened to fit notify.maxBodyBytes
   quotedMessage?: { id: string; sender: string; text?: string }
+  media?: {               // image/video/audio/document/sticker only
+    mediaId: string; mediaType: 'image' | 'video' | 'audio' | 'document' | 'sticker'
+    filename: string; mime?: string; size?: number; sha256?: string
+    pageCount?: number; width?: number; height?: number; durationSec?: number
+    mediaStatus: 'ready' | 'pending' | 'failed' | 'skipped' | 'disabled' | 'expired'
+    mediaUrl?: string; localPath?: string; expiresAt?: number; mediaError?: string; inlineData?: string
+  }
 }
 ```
 

@@ -145,6 +145,7 @@ function buildPayload(messages: MonitorMessage[]): NotificationPayload {
     messageCount: messages.length,
     senderCount: senders.size,
     ownMessageCount: messages.filter((m) => m.fromMe).length,
+    mediaCount: messages.filter((m) => m.media).length,
     messages,
   }
 }

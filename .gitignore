@@ -23,3 +23,6 @@ error-alerts.jsonl
 run.lock
 runtime-state.json
 error-alert-state.json
+
+# Attachment store (media.dir)
+media/

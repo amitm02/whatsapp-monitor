@@ -429,6 +429,17 @@ export function fitToBudget(
     delete m.senderAlt
     delete m.rawMessage
     if (m.quotedMessage?.text) m.quotedMessage = { ...m.quotedMessage, text: undefined }
+    if (m.media) {
+      // Keep what a consumer needs to fetch the file; drop the bulky/optional bits.
+      const { inlineData: _inline, localPath: _path, width: _w, height: _h, durationSec: _d, pageCount: _p, ...rest } = m.media
+      void _inline
+      void _path
+      void _w
+      void _h
+      void _d
+      void _p
+      m.media = rest
+    }
   }
   if (fits()) return { json, payload: p }
 

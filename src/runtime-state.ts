@@ -16,6 +16,15 @@ export interface RuntimeState {
   connectionState: ConnectionState
   lastActivityAt: number
   reconnectAttempts: number
+  /** Media store / HTTP server state, when `media.enabled`. */
+  media?: {
+    enabled: boolean
+    dir: string
+    baseUrl: string
+    serving: boolean
+    address: string | null
+    error?: string
+  }
 }
 
 function isProcessAlive(pid: number): boolean {

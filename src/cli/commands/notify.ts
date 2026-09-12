@@ -55,7 +55,7 @@ notifyCommand
     info(`[info] rawMessage:      ${notify.includeRaw ? 'included' : 'stripped'}`)
 
     const json = JSON.stringify(payload)
-    step(`generating synthetic payload (${payload.messageCount} message, ${Buffer.byteLength(json, 'utf-8')} bytes json)`)
+    step(`generating synthetic payload (${payload.messageCount} messages, ${Buffer.byteLength(json, 'utf-8')} bytes json)`)
 
     const dispatcher = new Dispatcher({
       notify,
@@ -125,9 +125,10 @@ function syntheticPayload(): NotificationPayload {
     isGroup: true,
     firstTimestamp: now,
     lastTimestamp: now,
-    messageCount: 1,
+    messageCount: 2,
     senderCount: 1,
     ownMessageCount: 0,
+    mediaCount: 1,
     messages: [
       {
         id: 'synthetic-1',
@@ -143,6 +144,32 @@ function syntheticPayload(): NotificationPayload {
         fromMe: false,
         isMentioned: false,
         isReplyToMe: false,
+      },
+      {
+        id: 'synthetic-2',
+        chatId: 'test@g.us',
+        chatName: 'whatsapp-monitor test',
+        sender: 'synthetic@s.whatsapp.net',
+        senderName: 'Tester',
+        timestamp: now,
+        text: 'weekly-plan.pdf',
+        type: 'document',
+        upsertType: 'notify',
+        isGroup: true,
+        fromMe: false,
+        isMentioned: false,
+        isReplyToMe: false,
+        media: {
+          mediaId: 'synthetic0000000000000000000test',
+          mediaType: 'document',
+          filename: 'weekly-plan.pdf',
+          mime: 'application/pdf',
+          size: 12345,
+          sha256: '0'.repeat(64),
+          pageCount: 1,
+          mediaStatus: 'disabled',
+          mediaError: 'synthetic payload from `notify test`; no file exists',
+        },
       },
     ],
   }

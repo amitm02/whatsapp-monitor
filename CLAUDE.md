@@ -13,6 +13,8 @@ A read-only WhatsApp **monitoring service** using Baileys 7. Runs as a persisten
 - `src/types.ts` — TypeScript interfaces
 - `src/notifier.ts` — Per-chat quiet-period buffering (pure; no Baileys dep)
 - `src/dispatcher.ts` — Runs the configured notifier per batch: `kind: "webhook"` (fetch POST, `${VAR}` env expansion, no shell), `kind: "openclaw-agent"` (spawn, no shell), or `command` (`sh -c`, JSON on stdin). Strips `rawMessage` unless `includeRaw`. Appends every payload to the JSONL log.
+- `src/media-store.ts` — Attachment store. Downloads image/video/audio/document (optionally sticker) messages via Baileys as they arrive (bounded concurrency, per-file timeout, size cap), writes `<mediaId>.<ext>` + a `<mediaId>.json` record under `media.dir`, mutates the message's `media` block in place (`pending` → `ready`/`failed`), sweeps expired files every 10 min (record kept as `expired`). `mediaId` = sha256(chatId/messageId) prefix, so redeliveries reuse the file.
+- `src/media-server.ts` — Read-only HTTP server for the store: `GET /media/<id>` (bytes, or JSON `{mediaStatus}` with 404 missing/pending, 410 expired, 502 failed), `/media/<id>/meta`, `/media?limit=`, `/health`. Client filter via `net.BlockList` from `media.serve.allowCidrs` (default loopback + Tailscale ranges), optional bearer token.
 - `src/error-alerts.ts` — Operator error-alert pipeline. Fires throttled, per-kind alerts via `errorAlerts.command` when the service hits trouble (conflict, logged-out, extended disconnect, consecutive dispatch failures). Same shell-based contract as `notify.command`.
 - `src/lockfile.ts` — PID-file lock (`~/.whatsapp-monitor/run.lock`) with stale-PID detection. Prevents two `run` processes from fighting over the same WhatsApp Web slot.
 - `src/runtime-state.ts` — Live runtime snapshot at `~/.whatsapp-monitor/runtime-state.json`. `run` writes it; `status` reads it (rejecting entries whose PID is dead) to surface the live connection state.
@@ -21,12 +23,13 @@ A read-only WhatsApp **monitoring service** using Baileys 7. Runs as a persisten
 - `src/cli/commands/link.ts` — QR / pairing-code linking. After the scan WhatsApp closes the socket with status 515 (restart required); the client reconnects and `link` then waits for the server's pending-notification drain (`receivedPendingNotifications`) plus a 10s grace before exiting, because the phone shows "Logging in…" until the companion finishes its app-state sync. Baileys' `creds.registered` is NOT a usable signal here — the QR flow never sets it. A 401 during linking wipes the auth dir and shows a fresh QR (max 2 retries); a leftover `creds.json` with no session keys is reported as an incomplete pairing that needs `link --reset`.
 - `src/cli/commands/notify.ts` — The `notify test` command
 - `src/cli/commands/error-alerts.ts` — The `error-alerts test` command
+- `src/cli/commands/media.ts` — `media list|show|sweep` (inspect the attachment store)
 - `src/cli/` — Commander CLI implementation
 - `skills/whatsapp-monitor/SKILL.md` — Agent-facing onboarding + operations skill (self-contained)
 
 ## Security Design
 
-1. **Read-only**: the client does NOT expose any Baileys send methods. It also never sends read receipts (no blue ticks on the phone) and sets `markOnlineOnConnect: false`, so the linked device never announces presence and the user's phone keeps getting WhatsApp notifications.
+1. **Read-only**: the client does NOT expose any Baileys send methods (the media store's only extra outbound traffic is Baileys' media-retry receipt, sent when the CDN has already dropped an upload; it asks the sender's phone to re-upload and posts nothing to any chat). It also never sends read receipts (no blue ticks on the phone) and sets `markOnlineOnConnect: false`, so the linked device never announces presence and the user's phone keeps getting WhatsApp notifications.
 2. **Allowlist filtering**: messages filtered at library level before reaching callers. `run` refuses to start with an empty allowlist unless `allowAll: true` is set explicitly (status/broadcast/newsletter JIDs are excluded even then). Either address form of a chat (phone JID or `@lid`) matches the allowlist.
 3. **Local config**: allowlist and notifier stored in a user-owned file (written with mode `0600`), not passed as parameters.
 4. `notify.command` runs with full shell access as the service user; docs call this out. Webhook mode uses no shell; secrets should be `${VAR}` references resolved from the service environment.
@@ -41,6 +44,7 @@ whatsapp-monitor status              # Report link/allowlist/notify/error-alerts
 whatsapp-monitor status --json       # Machine-readable status
 whatsapp-monitor notify test         # Fire one synthetic payload through notify.command
 whatsapp-monitor error-alerts test   # Fire one synthetic error alert through errorAlerts.command (bypasses throttle)
+whatsapp-monitor media list|show <id>|sweep   # Inspect / prune the attachment store
 whatsapp-monitor link                # QR code linking (default, interactive)
 whatsapp-monitor link --code --phone 12345678901
 whatsapp-monitor link --name "My Bot"
@@ -114,6 +118,14 @@ Config stored at `~/.whatsapp-monitor/config.json`. Top-level: `allowedGroups`, 
 
 Setting both `command` and `kind` is a config error. `includeRaw` (default false) controls whether the Baileys proto rides along in `rawMessage`; `skipOwnMessages` (default false) drops `fromMe` messages before batching. Volume controls (all off by default): `groupQuietPeriodSec`, `minIntervalSec` / `groupMinIntervalSec` (floor between flushes of the same chat), `skipBatchWhen: { onlyOwnMessages, noText }` (batch never dispatched or logged, one `skipped batch` log line), `maxBodyBytes` (dispatched body shrunk to fit: secondary fields → text caps 1500…50 chars → drop oldest; log keeps the full payload; payload gets `truncated`/`droppedMessageCount`, messages `textTruncated`), `retries` + `retryBackoffSec` (webhook only; network error/timeout/429/5xx; same `deliveryId` on every attempt). See `skills/whatsapp-monitor/SKILL.md` for the full onboarding and field reference.
 
+### Media (attachments)
+
+Top-level `media` block, orthogonal to `notify`. Every image/video/audio/document/sticker message always carries a `media` block (`mediaId`, `mediaType`, `filename`, `mime`, `size`, `sha256`, `pageCount`/`width`/`height`/`durationSec`, `mediaStatus`) built from the WhatsApp proto in `client.ts` (`describeMedia`). With `media.enabled: true`, `run` downloads the file on ingest and adds `mediaUrl` (`<baseUrl>/media/<mediaId>`), `localPath`, `expiresAt`; the batch flush waits at most `flushWaitSec` (10 s) for in-flight downloads and never blocks on them (`pending` keeps the final URL). Bytes never go in the payload; `inlineMaxBytes` (default 0) can base64 tiny files into `inlineData`, which `fitToBudget` drops first. `skipBatchWhen.noText` treats a `ready`/`pending` attachment as signal. Defaults: dir `~/.whatsapp-monitor/media`, bind `0.0.0.0:8766` filtered to loopback + Tailscale CIDRs, `baseUrl` auto-detected from the Tailscale IPv4 (set it to the MagicDNS name in prod), 24 h retention, 100 MB cap, stickers off. `runtime-state.json` carries the server state so `status` can show it. Payload contract for consumers (README/skill prompts): `ready` → GET `mediaUrl`; `pending` → retry; `failed`/`skipped`/`disabled`/`expired` → ask the owner to re-share (filename + message id).
+
+```json
+{ "media": { "enabled": true, "baseUrl": "http://my-mac.example-tailnet.ts.net:8766" } }
+```
+
 ### Error alerts (operator notifications on service issues)
 
 Orthogonal to `notify` — this is for the operator, not for forwarding messages. If the service hits trouble (WhatsApp stream conflict, logged-out, extended disconnect, repeated dispatch failures, auth dir missing at startup), `errorAlerts.command` is invoked via `sh -c` with a short JSON describing the incident on stdin and `WAM_ERROR_ALERT_*` env vars (`WAM_ERROR_ALERT_KIND`, `WAM_ERROR_ALERT_MESSAGE`, `WAM_ERROR_ALERT_TIMESTAMP`).
@@ -146,6 +158,7 @@ Error alerts cannot detect the service crashing (no process to send from). For c
 - **Structured mode (`kind: "openclaw-agent"`)**: dispatcher calls `spawn('openclaw', ['agent', '--agent', ..., '--session-id', resolvedTemplate, '--message', brief+'\n\n---\n\n'+json])`. No shell, no quoting. `behaviorFile` read once per dispatch.
 - **Webhook mode (`kind: "webhook"`)**: `fetch(url, { method: 'POST', headers, body: json })` with `Content-Type: application/json` added unless set. `${VAR}` in `url`/header values is expanded from `process.env` at dispatch time; an unset variable fails the dispatch. 2xx → `exitCode 0`, otherwise `exitCode 1` (+ `httpStatus`), so the `dispatchFailures` error alert applies unchanged. `timeoutSec` aborts the request.
 - **Command mode (`command: "..."`)**: invoked via `sh -c` for every batched notification. JSON payload written to child **stdin**. Convenience env vars: `WAM_CHAT_ID`, `WAM_CHAT_NAME`, `WAM_IS_GROUP`, `WAM_MESSAGE_COUNT`, `WAM_FIRST_TS`, `WAM_LAST_TS`.
+- Every payload carries `mediaCount`; media messages carry a `media` block (see "Media" above).
 - Every payload carries a `deliveryId` (UUID, generated at flush) so consumers can dedupe retries; per-message `isMentioned` / `isReplyToMe` are derived from `contextInfo.mentionedJid` / `contextInfo.participant` against the account's own phone JID and LID.
 - Each payload is always appended to `logFile` regardless of command outcome (durable record). The log gets the full payload even when the dispatched body was shrunk.
 - `timeoutSec` bounds each child: SIGTERM at timeout, SIGKILL 2s later.
