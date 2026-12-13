@@ -129,6 +129,39 @@ Top-level `media` block, orthogonal to `notify`. Every image/video/audio/documen
 { "media": { "enabled": true, "baseUrl": "http://my-mac.example-tailnet.ts.net:8766" } }
 ```
 
+### MCP connector (`mcp` command): allow-list and "why is it not answering"
+
+The `mcp` command is its own process and launchd job (`com.whatsapp-monitor.mcp`), public through Tailscale Funnel at `https://<machine>.<tailnet>.ts.net/mcp`. Its only settings in `config.json` are the caller allow-list:
+
+```json
+{ "mcp": { "allowCidrs": ["160.79.104.0/21", "153.61.208.0/20"] } }
+```
+
+- **Off** (default): no `mcp` block, or an empty list. Any address may try the key.
+- **On**: any non-empty list. A caller outside it gets `403` before the key is even looked at. This includes calls from this Mac and from home, so local `curl` tests are refused too.
+- **Turn off**: remove the `mcp` block (or set `"allowCidrs": []`). **Add a range**: append a CIDR string (`"203.0.113.0/24"`; a bare address means that one address). After any change restart the job: `launchctl kickstart -k gui/$(id -u)/com.whatsapp-monitor.mcp`. The list is read at start only.
+- A list that is present but malformed (bad JSON in `config.json`, or an entry that is not an address range) makes `mcp` **refuse to start** rather than run open; the reason is the last line of `~/.whatsapp-monitor/mcp.log`.
+- The two ranges above are the outbound IPv4 ranges Anthropic publishes for connector calls (https://platform.claude.com/docs/en/api/ip-addresses, read 2026-12-13; no IPv6 outbound range is published). They are shared by every Claude user, so the list keeps scanners out but is not a substitute for the key.
+
+What each refusal looks like in `~/.whatsapp-monitor/mcp-refused.log` (`<time> <caller address> <method> <path> -> <status> (<reason>)`):
+
+- `-> 403 (address not in allow-list)`: caller outside the list. The key was not checked.
+- `-> 401 (no Authorization header)` / `(Authorization is not a Bearer token)` / `(wrong key)`: key problem.
+- `<address> blocked: too many refused requests…`: 10 refusals from that address in 10 minutes; its further keyless or wrong-key requests get a bare `429` for 15 minutes and are not logged. The right key is never blocked.
+
+Calls that carried the right key are in `~/.whatsapp-monitor/mcp-access.log` (`<time> <caller> POST /mcp [tools/call:get_status] -> 200`).
+
+**When the connector stops answering, check in this order:**
+
+1. **Mac asleep or offline.** Nothing reaches it; neither log gets a new line.
+2. **Funnel off.** `/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel status` must show the `https://…ts.net` address proxying to `http://127.0.0.1:8767`. Re-enable: `… funnel --bg 8767`.
+3. **Job not running.** `launchctl list | grep com.whatsapp-monitor.mcp` should show a PID. If not, read the last lines of `~/.whatsapp-monitor/mcp.log` (refused to start: missing/short/too-open key file, bad allow-list). Also: the job runs `dist/` from this working tree, so a build from a branch without the `mcp` command breaks it.
+4. **Key changed.** After `mcp rotate-key` (or any edit of `~/.whatsapp-monitor/mcp-key`) the job must be restarted and the new key pasted into the connector in Claude. Symptom: `401 (wrong key)` lines from Anthropic addresses.
+5. **Caller outside the allow-list.** Symptom: `403 (address not in allow-list)` lines. If the refused address is Anthropic's, they changed their ranges (next point); otherwise it is someone else and the list is doing its job.
+6. **Anthropic changed its ranges.** Compare the refused address with the docs page above and update `mcp.allowCidrs`, or turn the list off to confirm that this is the cause.
+
+If requests show up in `mcp-access.log` with `-> 200` and Claude still reports a failure, the problem is on the Claude side (connector settings, tool permission), not here.
+
 ### Error alerts (operator notifications on service issues)
 
 Orthogonal to `notify` — this is for the operator, not for forwarding messages. If the service hits trouble (WhatsApp stream conflict, logged-out, extended disconnect, repeated dispatch failures, auth dir missing at startup), `errorAlerts.command` is invoked via `sh -c` with a short JSON describing the incident on stdin and `WAM_ERROR_ALERT_*` env vars (`WAM_ERROR_ALERT_KIND`, `WAM_ERROR_ALERT_MESSAGE`, `WAM_ERROR_ALERT_TIMESTAMP`).
