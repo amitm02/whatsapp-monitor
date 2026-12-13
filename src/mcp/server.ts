@@ -94,13 +94,14 @@ export class McpServer {
     })
   }
 
-  private authorized(req: IncomingMessage): boolean {
+  /** null when the key is right; otherwise why not (for the log only — the client just sees 401). */
+  private authFailure(req: IncomingMessage): string | null {
     const auth = req.headers.authorization
-    if (typeof auth !== 'string') return false
+    if (typeof auth !== 'string') return 'no Authorization header'
     const m = /^Bearer\s+(.+)$/i.exec(auth.trim())
-    if (!m) return false
+    if (!m) return 'Authorization is not a Bearer token'
     // Compare fixed-length digests so the check is constant-time regardless of input length.
-    return timingSafeEqual(sha256(m[1].trim()), this.keyDigest)
+    return timingSafeEqual(sha256(m[1].trim()), this.keyDigest) ? null : 'wrong key'
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -108,10 +109,11 @@ export class McpServer {
 
     // Key check first, before any routing, so nothing about the server is
     // visible without it.
-    if (!this.authorized(req)) {
+    const authFailure = this.authFailure(req)
+    if (authFailure) {
       res.setHeader('WWW-Authenticate', 'Bearer')
       sendJson(res, 401, { error: 'unauthorized' })
-      this.opts.log(`${req.method} ${safePath(path)} -> 401`)
+      this.opts.log(`${req.method} ${safePath(path)} -> 401 (${authFailure})`)
       return
     }
     if (path !== '/mcp') {
