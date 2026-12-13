@@ -1142,7 +1142,7 @@ The `rm -rf ~/.whatsapp-monitor` step is intentionally separate — users who pl
 
 ## Prerequisites
 
-- Node.js >= 20 (`node --version`). The tool runs on the Baileys 7 release-candidate line.
+- Node.js >= 20 (`node --version`). The tool runs on the stable Baileys 7 line.
 - `whatsapp-monitor` on `PATH`, latest npm version (see Step 0).
 - For OpenClaw integration: `openclaw` CLI installed and reachable on `PATH` for the service user — including inside launchd/systemd (see process-manager notes above).
 - At least one chat in the allowlist (Step 2), or `allowAll` on, before `run` will start.

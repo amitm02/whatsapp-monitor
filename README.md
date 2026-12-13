@@ -523,7 +523,7 @@ await client.connect()
 - 14+ days of phone inactivity logs out linked devices.
 - **LID addressing.** WhatsApp increasingly identifies users by an opaque `<id>@lid` instead of the phone-number JID. Baileys 7 exposes the other form when it knows it (`remoteJidAlt` / `participantAlt`, plus a LID⇄PN store) and this tool resolves to the phone-number JID whenever possible, but a mapping is not always available. If a DM never shows up, run `whatsapp-monitor messages -a` to see both address forms (`chatId / chatIdAlt`) and allowlist whichever one arrives — either form matches.
 
-This project tracks the Baileys 7 release-candidate line (`7.0.0-rc*`); there is no stable 7.0.0 yet.
+This project tracks the stable Baileys 7 line (`^7.2.1`).
 
 A persistent listener closes all of these gaps as much as WhatsApp allows. Run it under a process manager; don't rely on one-shot `messages` for anything important.
 

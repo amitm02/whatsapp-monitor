@@ -35,7 +35,7 @@
   "license": "MIT",
   "dependencies": {
     "@hapi/boom": "^9.1.4",
-    "@whiskeysockets/baileys": "^7.0.0-rc14",
+    "@whiskeysockets/baileys": "^7.2.1",
     "commander": "^12.1.0",
     "pino": "^9.6.0",
     "qrcode-terminal": "^0.12.0"

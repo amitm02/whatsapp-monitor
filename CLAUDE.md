@@ -217,7 +217,7 @@ Error alerts cannot detect the service crashing (no process to send from). For c
 
 ## Baileys version and LID addressing
 
-Tracks the Baileys **7.0.0 release-candidate line** (`^7.0.0-rc14`); no stable 7.0.0 exists yet. Node >= 20. WhatsApp increasingly addresses users by `<id>@lid`; the client resolves LIDs to phone-number JIDs via `remoteJidAlt` / `participantAlt` and `socket.signalRepository.lidMapping.getPNForLID`, and exposes the other form as `chatIdAlt` / `senderAlt` on `MonitorMessage`. `fromMe` is set on every message; in DMs, own messages are attributed to the linked account's JID rather than the contact, and every own message gets `senderName` `"Me"` / `"Me (<push name>)"` plus a top-level `ownMessageCount` on the payload so agents reading the batch as context can tell the user's words from a contact's. Group metadata is cached for 10 min (`cachedGroupMetadata` is wired into the socket).
+Tracks the stable Baileys **7.x line** (`^7.2.1`). Node >= 20. WhatsApp increasingly addresses users by `<id>@lid`; the client resolves LIDs to phone-number JIDs via `remoteJidAlt` / `participantAlt` and `socket.signalRepository.lidMapping.getPNForLID`, and exposes the other form as `chatIdAlt` / `senderAlt` on `MonitorMessage`. `fromMe` is set on every message; in DMs, own messages are attributed to the linked account's JID rather than the contact, and every own message gets `senderName` `"Me"` / `"Me (<push name>)"` plus a top-level `ownMessageCount` on the payload so agents reading the batch as context can tell the user's words from a contact's. Group metadata is cached for 10 min (`cachedGroupMetadata` is wired into the socket).
 
 ## Briefing downstream agents
 
