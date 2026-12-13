@@ -6,6 +6,7 @@ import { homedir } from 'os'
 import { dirname, join } from 'path'
 import { McpServer } from '../../mcp/server.js'
 import { AllowList, FailureLimiter, type ParsedCidr, parseCidr, RotatingLog } from '../../mcp/guard.js'
+import { CursorStore } from '../../mcp/batches.js'
 
 const require = createRequire(import.meta.url)
 const { version } = require('../../../package.json') as { version: string }
@@ -14,6 +15,8 @@ const CONFIG_DIR = join(homedir(), '.whatsapp-monitor')
 const DEFAULT_KEY_FILE = join(CONFIG_DIR, 'mcp-key')
 const MIN_KEY_LENGTH = 32
 const DEFAULT_CONFIG_FILE = join(CONFIG_DIR, 'config.json')
+const DEFAULT_NOTIFY_LOG = join(CONFIG_DIR, 'notifications.jsonl')
+const DEFAULT_CURSOR_FILE = join(CONFIG_DIR, 'mcp-cursor.json')
 const LAUNCHD_LABEL = 'com.whatsapp-monitor.mcp'
 
 interface McpOptions {
@@ -22,6 +25,8 @@ interface McpOptions {
   keyFile: string
   configFile: string
   logDir: string
+  logFile: string
+  cursorFile: string
 }
 
 /**
@@ -48,12 +53,14 @@ function readAllowCidrs(configFile: string): ParsedCidr[] {
  * WhatsApp, never takes the run lock, and only reads local state files.
  */
 export const mcpCommand = new Command('mcp')
-  .description('Serve a read-only MCP endpoint (status only) on loopback, for use behind an HTTPS tunnel.')
+  .description('Serve a read-only MCP endpoint (status + new message batches) on loopback, for use behind an HTTPS tunnel.')
   .option('--port <port>', 'TCP port to listen on', '8767')
   .option('--host <host>', 'Bind address (loopback only)', '127.0.0.1')
   .option('--key-file <path>', 'File holding the API key (mode 0600)', DEFAULT_KEY_FILE)
   .option('--config-file <path>', 'Config file to read the optional mcp.allowCidrs list from', DEFAULT_CONFIG_FILE)
   .option('--log-dir <dir>', 'Where mcp-access.log and mcp-refused.log are written', CONFIG_DIR)
+  .option('--log-file <path>', 'The monitor\'s notification log (JSONL) that get_new_batches reads', DEFAULT_NOTIFY_LOG)
+  .option('--cursor-file <path>', 'Where the saved read position is kept', DEFAULT_CURSOR_FILE)
   .action(async (options: McpOptions) => {
     const log = (msg: string) => console.error(`[mcp ${new Date().toISOString()}] ${msg}`)
 
@@ -93,6 +100,18 @@ export const mcpCommand = new Command('mcp')
       process.exit(1)
     }
 
+    // The read position for get_new_batches. First start: created at the end of
+    // the log as it is now, so history is never served.
+    let cursor: CursorStore
+    try {
+      const opened = CursorStore.open(options.cursorFile, options.logFile)
+      cursor = opened.store
+      log(`cursor ${opened.created ? 'created at the end of the current log' : 'loaded'}: position ${cursor.current} (${options.cursorFile})`)
+    } catch (err) {
+      console.error(`Cannot use the cursor file ${options.cursorFile}: ${err instanceof Error ? err.message : String(err)}. Refusing to start.`)
+      process.exit(1)
+    }
+
     const accessLog = new RotatingLog(join(options.logDir, 'mcp-access.log'))
     const refusedLog = new RotatingLog(join(options.logDir, 'mcp-refused.log'))
 
@@ -105,11 +124,12 @@ export const mcpCommand = new Command('mcp')
       refusedLog: (msg) => refusedLog.write(msg),
       allowList: new AllowList(allowCidrs),
       limiter: new FailureLimiter(),
+      cursor,
       sources: {
         version,
         serverStartedAt: Date.now(),
         runtimeStatePath: join(CONFIG_DIR, 'runtime-state.json'),
-        logFile: join(CONFIG_DIR, 'notifications.jsonl'),
+        logFile: options.logFile,
         mediaDir: join(CONFIG_DIR, 'media'),
       },
     })
@@ -117,7 +137,7 @@ export const mcpCommand = new Command('mcp')
     try {
       const addr = await server.start()
       log(
-        `listening on ${addr} (path /mcp, tools: get_status, key file: ${options.keyFile}, ` +
+        `listening on ${addr} (path /mcp, tools: get_status get_new_batches commit_cursor, key file: ${options.keyFile}, ` +
           `allow-list: ${allowCidrs.length > 0 ? `${allowCidrs.length} range(s)` : 'off'}, logs: ${options.logDir}/mcp-{access,refused}.log)`,
       )
     } catch (err) {
