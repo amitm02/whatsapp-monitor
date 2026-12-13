@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'http'
 import type { AddressInfo } from 'net'
 import { collectStatus, type StatusSources } from './status.js'
+import { type AllowList, callerAddress, type FailureLimiter, safeToken } from './guard.js'
 
 /**
  * Minimal read-only MCP server (Streamable HTTP, stateless, JSON responses)
@@ -14,6 +15,12 @@ import { collectStatus, type StatusSources } from './status.js'
  * before any routing. The server binds loopback only: it is meant to sit
  * behind a tunnel that terminates HTTPS (e.g. Tailscale Funnel).
  *
+ * Order of checks per request: optional caller allow-list (403), key (401,
+ * or a bare 429 once a caller has been refused too often), then routing.
+ * The right key always passes the refusal limit: Claude calls from
+ * addresses shared by all its users, so a stranger sending wrong keys from
+ * there must not be able to lock the owner out.
+ *
  * This first version exposes a single tool, `get_status`, which returns
  * counts and times only — no message content, names, ids or paths.
  */
@@ -22,11 +29,19 @@ export interface McpServerOptions {
   port: number
   key: string
   sources: StatusSources
+  /** Start/stop and internal errors (stderr). Never request lines. */
   log: (msg: string) => void
+  /** One line per authenticated request: caller, method, path, rpc methods / tool, status. */
+  accessLog: (msg: string) => void
+  /** One line per refused request (not allowed, no key, wrong key) and per block. */
+  refusedLog: (msg: string) => void
+  allowList: AllowList
+  limiter: FailureLimiter
 }
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
-const MAX_BODY_BYTES = 1024 * 1024
+const MAX_BODY_BYTES = 256 * 1024
+const MAX_CONNECTIONS = 64
 
 const TOOLS = [
   {
@@ -63,7 +78,7 @@ export class McpServer {
   async start(): Promise<string> {
     const server = createServer((req, res) => {
       this.handle(req, res).catch((err) => {
-        this.opts.log(`request failed: ${formatError(err)}`)
+        this.opts.refusedLog(`- request failed: ${safeToken(formatError(err), 200)}`)
         if (!res.headersSent) sendJson(res, 500, { error: 'internal error' })
         else res.end()
       })
@@ -71,6 +86,8 @@ export class McpServer {
     server.keepAliveTimeout = 5000
     server.requestTimeout = 30_000
     server.headersTimeout = 10_000
+    server.maxConnections = MAX_CONNECTIONS
+    server.maxRequestsPerSocket = 100
     this.server = server
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
@@ -105,27 +122,55 @@ export class McpServer {
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const path = new URL(req.url ?? '/', 'http://localhost').pathname.replace(/\/+$/, '') || '/'
+    const caller = callerAddress(req)
+    const method = safeToken(req.method ?? '?', 10)
+    // A malformed request target must not throw before the key check.
+    let path = '?'
+    try {
+      path = new URL(req.url ?? '/', 'http://localhost').pathname.replace(/\/+$/, '') || '/'
+    } catch {
+      // keep '?': it matches no route
+    }
+    const shown = `${caller} ${method} ${safeToken(path)}`
 
-    // Key check first, before any routing, so nothing about the server is
-    // visible without it.
+    if (!this.opts.allowList.allows(caller)) {
+      res.setHeader('Connection', 'close')
+      sendJson(res, 403, { error: 'forbidden' })
+      this.opts.refusedLog(`${shown} -> 403 (address not in allow-list)`)
+      return
+    }
+
+    // Key check before any routing, so nothing about the server is visible
+    // without it. The body of a refused request is never read.
     const authFailure = this.authFailure(req)
     if (authFailure) {
+      res.setHeader('Connection', 'close')
+      const blockedFor = this.opts.limiter.blockedFor(caller)
+      if (blockedFor > 0) {
+        // Already told once in the log when the block started; stay quiet now.
+        res.setHeader('Retry-After', String(blockedFor))
+        sendJson(res, 429, { error: 'too many refused requests' })
+        return
+      }
+      const startsBlock = this.opts.limiter.recordFailure(caller)
       res.setHeader('WWW-Authenticate', 'Bearer')
       sendJson(res, 401, { error: 'unauthorized' })
-      this.opts.log(`${req.method} ${safePath(path)} -> 401 (${authFailure})`)
+      this.opts.refusedLog(`${shown} -> 401 (${authFailure})`)
+      if (startsBlock) {
+        this.opts.refusedLog(`${caller} blocked: too many refused requests; further ones get 429 and are not logged until the block ends`)
+      }
       return
     }
     if (path !== '/mcp') {
       sendJson(res, 404, { error: 'not found' })
-      this.opts.log(`${req.method} ${safePath(path)} -> 404`)
+      this.opts.accessLog(`${shown} -> 404`)
       return
     }
     if (req.method !== 'POST') {
       // Stateless server: no SSE stream to open (GET) and no session to end (DELETE).
       res.setHeader('Allow', 'POST')
       sendJson(res, 405, { error: 'method not allowed' })
-      this.opts.log(`${req.method} /mcp -> 405`)
+      this.opts.accessLog(`${shown} -> 405`)
       return
     }
 
@@ -135,7 +180,7 @@ export class McpServer {
     } catch (err) {
       const tooLarge = err instanceof Error && err.message === 'body too large'
       sendJson(res, tooLarge ? 413 : 400, rpcError(null, -32700, tooLarge ? 'Request too large' : 'Parse error'))
-      this.opts.log(`POST /mcp -> ${tooLarge ? 413 : 400}`)
+      this.opts.accessLog(`${shown} -> ${tooLarge ? 413 : 400}`)
       return
     }
 
@@ -143,14 +188,14 @@ export class McpServer {
     const requests = (isBatch ? (body as unknown[]) : [body]) as JsonRpcRequest[]
     if (requests.length === 0 || requests.length > 20) {
       sendJson(res, 400, rpcError(null, -32600, 'Invalid Request'))
-      this.opts.log('POST /mcp -> 400')
+      this.opts.accessLog(`${shown} -> 400`)
       return
     }
 
     const responses: JsonRpcResponse[] = []
     const methods: string[] = []
     for (const r of requests) {
-      methods.push(typeof r?.method === 'string' ? r.method.slice(0, 40) : '?')
+      methods.push(describeCall(r))
       const out = await this.dispatch(r)
       if (out) responses.push(out)
     }
@@ -162,7 +207,7 @@ export class McpServer {
     } else {
       sendJson(res, 200, isBatch ? responses : responses[0])
     }
-    this.opts.log(`POST /mcp [${methods.join(',')}] -> ${res.statusCode}`)
+    this.opts.accessLog(`${shown} [${methods.join(',')}] -> ${res.statusCode}`)
   }
 
   private async dispatch(r: JsonRpcRequest): Promise<JsonRpcResponse | null> {
@@ -207,7 +252,7 @@ export class McpServer {
             result: { content: [{ type: 'text', text: JSON.stringify(status, null, 2) }], isError: false },
           }
         } catch (err) {
-          this.opts.log(`get_status failed: ${formatError(err)}`)
+          this.opts.accessLog(`- get_status failed: ${safeToken(formatError(err), 200)}`)
           return {
             jsonrpc: '2.0',
             id,
@@ -256,9 +301,13 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(json)
 }
 
-/** Paths are attacker-controlled on a public address: keep log lines short and printable. */
-function safePath(path: string): string {
-  return path.replace(/[^\x21-\x7e]/g, '?').slice(0, 60)
+/** `initialize`, `tools/list`, `tools/call:get_status` … for the access log. */
+function describeCall(r: JsonRpcRequest): string {
+  if (!r || typeof r !== 'object' || typeof r.method !== 'string') return '?'
+  const method = safeToken(r.method, 40)
+  if (r.method !== 'tools/call') return method
+  const name = (r.params as { name?: unknown } | undefined)?.name
+  return `${method}:${typeof name === 'string' ? safeToken(name, 40) : '?'}`
 }
 
 function formatError(err: unknown): string {

@@ -406,6 +406,9 @@ export async function loadConfig(): Promise<MonitorConfig> {
     notify: normalizeNotify(parsed.notify),
     errorAlerts: normalizeErrorAlerts(parsed.errorAlerts),
     media: normalizeMedia(parsed.media),
+    // Read by the `mcp` command straight from the file; carried through here
+    // only so `config …` commands that rewrite the file keep the block.
+    ...(parsed.mcp && typeof parsed.mcp === 'object' ? { mcp: parsed.mcp } : {}),
   }
 }
 

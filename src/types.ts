@@ -197,6 +197,16 @@ export interface MonitorConfig {
   notify?: NotifyConfig
   errorAlerts?: ErrorAlertsConfig
   media?: MediaConfig
+  /** Settings of the separate `mcp` command. `run` ignores them; kept here so config edits preserve the block. */
+  mcp?: McpConfig
+}
+
+export interface McpConfig {
+  /**
+   * Address ranges (CIDR) allowed to reach the MCP endpoint at all. Missing or
+   * empty = off: any address may try the key. A wrong list locks the connector out.
+   */
+  allowCidrs?: string[]
 }
 
 export interface NotificationPayload {
