@@ -11,6 +11,7 @@ import { notifyCommand } from './commands/notify.js'
 import { errorAlertsCommand } from './commands/error-alerts.js'
 import { statusCommand } from './commands/status.js'
 import { mediaCommand } from './commands/media.js'
+import { mcpCommand } from './commands/mcp.js'
 
 const require = createRequire(import.meta.url)
 const { version } = require('../../package.json')
@@ -27,6 +28,7 @@ program.addCommand(statusCommand)
 program.addCommand(notifyCommand)
 program.addCommand(errorAlertsCommand)
 program.addCommand(mediaCommand)
+program.addCommand(mcpCommand)
 program.addCommand(linkCommand)
 program.addCommand(groupsCommand)
 program.addCommand(configCommand)

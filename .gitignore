@@ -26,3 +26,6 @@ error-alert-state.json
 
 # Attachment store (media.dir)
 media/
+
+# MCP connector runtime files (normally in ~/.whatsapp-monitor/)
+mcp-key

@@ -24,6 +24,7 @@ A read-only WhatsApp **monitoring service** using Baileys 7. Runs as a persisten
 - `src/cli/commands/notify.ts` — The `notify test` command
 - `src/cli/commands/error-alerts.ts` — The `error-alerts test` command
 - `src/cli/commands/media.ts` — `media list|show|sweep` (inspect the attachment store)
+- `src/cli/commands/mcp.ts`, `src/mcp/` — The `mcp` command: a read-only MCP endpoint (Streamable HTTP, stateless, hand-rolled JSON-RPC, no SDK) for a Claude custom connector. Separate process from `run`: never connects to WhatsApp, never takes the run lock. Binds loopback only (default `127.0.0.1:8767`, path `/mcp`), meant to sit behind an HTTPS tunnel (Tailscale Funnel). Every request needs `Authorization: Bearer <key>`, checked before routing; the key is read from `~/.whatsapp-monitor/mcp-key` (mode 0600) and the command refuses to start without it. v1 exposes one tool, `get_status` (counts and times only, no message content, names, ids or paths). launchd label: `com.whatsapp-monitor.mcp`, log `~/.whatsapp-monitor/mcp.log`.
 - `src/cli/` — Commander CLI implementation
 - `skills/whatsapp-monitor/SKILL.md` — Agent-facing onboarding + operations skill (self-contained)
 
@@ -45,6 +46,7 @@ whatsapp-monitor status --json       # Machine-readable status
 whatsapp-monitor notify test         # Fire one synthetic payload through notify.command
 whatsapp-monitor error-alerts test   # Fire one synthetic error alert through errorAlerts.command (bypasses throttle)
 whatsapp-monitor media list|show <id>|sweep   # Inspect / prune the attachment store
+whatsapp-monitor mcp [--port 8767] [--key-file <path>]   # Read-only MCP endpoint (status only) on loopback
 whatsapp-monitor link                # QR code linking (default, interactive)
 whatsapp-monitor link --code --phone 12345678901
 whatsapp-monitor link --name "My Bot"
