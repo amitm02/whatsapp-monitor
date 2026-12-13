@@ -1,0 +1,179 @@
+// Tests for the pull path: the notification log writer and the MCP cursor.
+// Run with `npm test` (builds first; the tests import from dist/).
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { appendFileSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { CursorStore, readNewBatches, commitCursor } from '../dist/mcp/batches.js'
+import { monitorHealth } from '../dist/mcp/status.js'
+import { Dispatcher } from '../dist/dispatcher.js'
+
+const dir = () => mkdtempSync(join(tmpdir(), 'wam-pull-'))
+const line = (i, text = `hello ${i}`) =>
+  `${JSON.stringify({ deliveryId: `d${i}`, chatId: 'c', messageCount: 1, messages: [{ id: `m${i}`, text, fromMe: false, rawMessage: { secret: 1 } }], localPath: '/x' })}\n`
+const ids = (r) => r.batches.map((b) => b.deliveryId)
+const fresh = (initial = '') => {
+  const d = dir()
+  const log = join(d, 'n.jsonl')
+  const cur = join(d, 'c.json')
+  if (initial !== null) writeFileSync(log, initial)
+  return { log, cur, store: CursorStore.open(cur, log).store }
+}
+const code = (c) => (err) => err.code === c
+
+test('history before the cursor is never served; new batches are', async () => {
+  const { log, store } = fresh(line(1) + line(2))
+  assert.deepEqual(ids(await readNewBatches(log, store)), [])
+  appendFileSync(log, line(3))
+  const r = await readNewBatches(log, store)
+  assert.deepEqual(ids(r), ['d3'])
+  assert.equal(r.batches[0].messages[0].rawMessage, undefined)
+  assert.equal(r.batches[0].localPath, undefined)
+})
+
+test('paging, commit, and commit never moving backwards', async () => {
+  const { log, cur, store } = fresh()
+  for (let i = 0; i < 5; i++) appendFileSync(log, line(i))
+  const p1 = await readNewBatches(log, store, { limit: 2 })
+  assert.deepEqual([ids(p1), p1.hasMore], [['d0', 'd1'], true])
+  const p2 = await readNewBatches(log, store, { from: Number(p1.nextCursor), limit: 10 })
+  assert.deepEqual([ids(p2), p2.hasMore], [['d2', 'd3', 'd4'], false])
+  assert.deepEqual(ids(await readNewBatches(log, store, { limit: 2 })), ['d0', 'd1'], 'uncommitted call repeats')
+  assert.equal((await commitCursor(log, store, p2.nextCursor)).moved, true)
+  assert.equal((await commitCursor(log, store, p1.nextCursor)).moved, false)
+  assert.deepEqual(ids(await readNewBatches(log, store)), [])
+  await assert.rejects(readNewBatches(log, store, { from: Number(p1.nextCursor) }), code('cursor-behind-saved'))
+  // a restart loads the same position
+  assert.equal(CursorStore.open(cur, log).store.current, Number(p2.nextCursor))
+})
+
+test('a half-written last line is not served until it is complete', async () => {
+  const { log, store } = fresh()
+  appendFileSync(log, line(1) + line(2).slice(0, 20))
+  const r = await readNewBatches(log, store)
+  assert.deepEqual([ids(r), r.hasMore], [['d1'], false])
+  appendFileSync(log, line(2).slice(20))
+  assert.deepEqual(ids(await readNewBatches(log, store, { from: Number(r.nextCursor) })), ['d2'])
+})
+
+test('cursor created while a line is being written starts at that line', async () => {
+  const { log, store } = fresh(line(1) + line(2).slice(0, 30))
+  appendFileSync(log, line(2).slice(30) + line(3))
+  assert.deepEqual(ids(await readNewBatches(log, store)), ['d2', 'd3'])
+})
+
+test('commit rejects positions that are not line starts or past the end', async () => {
+  const { log, store } = fresh()
+  appendFileSync(log, line(1))
+  await assert.rejects(commitCursor(log, store, '5'), code('cursor-not-on-line-boundary'))
+  await assert.rejects(commitCursor(log, store, '99999'), code('cursor-past-end'))
+  await assert.rejects(commitCursor(log, store, 'abc'), code('bad-cursor'))
+})
+
+test('invalid lines are passed over and counted', async () => {
+  const { log, store } = fresh()
+  appendFileSync(log, `${line(1)}not json\n\n${line(2)}`)
+  const r = await readNewBatches(log, store)
+  assert.deepEqual([ids(r), r.skippedLines], [['d1', 'd2'], 1])
+})
+
+test('a line bigger than the read window is served alone, shortened, and does not block', async () => {
+  const { log, store } = fresh()
+  appendFileSync(log, line(1, 'y'.repeat(5 * 1024 * 1024)) + line(2))
+  const r = await readNewBatches(log, store)
+  assert.deepEqual([ids(r), r.hasMore], [['d1'], true])
+  assert.equal(r.batches[0].truncated, true)
+  assert.ok(JSON.stringify(r.batches[0]).length <= 90_000)
+  assert.deepEqual(ids(await readNewBatches(log, store, { from: Number(r.nextCursor) })), ['d2'])
+})
+
+test('a big line that is still being written gives an empty result, not an error', async () => {
+  const { log, store } = fresh()
+  appendFileSync(log, line(1, 'y'.repeat(5 * 1024 * 1024)).slice(0, -1))
+  const r = await readNewBatches(log, store)
+  assert.deepEqual([r.count, r.hasMore, r.nextCursor], [0, false, '0'])
+})
+
+test('a replaced log is refused, whether it is smaller, longer, or lands on a line start', async () => {
+  // smaller
+  let t = fresh(line(1) + line(2))
+  writeFileSync(t.log, line(9))
+  await assert.rejects(readNewBatches(t.log, t.store), code('log-smaller-than-cursor'))
+  // longer, offset inside a line
+  t = fresh(line(1) + line(2))
+  writeFileSync(t.log, line(10, 'a much longer text than before') + line(11) + line(12))
+  await assert.rejects(readNewBatches(t.log, t.store), code('log-replaced'))
+  // longer, and the old offset happens to be a line start: only the anchor can tell
+  t = fresh(line(1) + line(2))
+  writeFileSync(t.log, line(7) + line(8) + line(9))
+  await assert.rejects(readNewBatches(t.log, t.store), code('log-replaced'))
+  await assert.rejects(commitCursor(t.log, t.store, String(statSync(t.log).size)), code('log-replaced'))
+})
+
+test('a cursor file from before anchors still loads, and gets an anchor at the next commit', async () => {
+  const d = dir()
+  const log = join(d, 'n.jsonl')
+  const cur = join(d, 'c.json')
+  writeFileSync(log, line(1))
+  writeFileSync(cur, JSON.stringify({ offset: statSync(log).size, updatedAt: 'x' }))
+  const { store, created } = CursorStore.open(cur, log)
+  assert.equal(created, false)
+  assert.equal(store.anchor, null)
+  appendFileSync(log, line(2))
+  const r = await readNewBatches(log, store)
+  assert.deepEqual(ids(r), ['d2'])
+  await commitCursor(log, store, r.nextCursor)
+  assert.match(JSON.parse(readFileSync(cur, 'utf-8')).anchor, /^[0-9a-f]{64}$/)
+})
+
+test('no log file yet: cursor starts at 0 and the first batch is served', async () => {
+  const { log, store } = fresh(null)
+  assert.equal(store.current, 0)
+  assert.equal((await readNewBatches(log, store)).count, 0)
+  writeFileSync(log, line(1))
+  assert.deepEqual(ids(await readNewBatches(log, store)), ['d1'])
+})
+
+const notify = (logFile) => ({ mode: 'disabled', logFile, includeRaw: false, maxBodyBytes: 0, timeoutSec: 5, retries: 0, retryBackoffSec: 0 })
+const payload = (i) => ({ deliveryId: `d${i}`, chatId: `chat${i}`, messageCount: 1, messages: [{ id: `m${i}`, text: 'hi' }] })
+
+test('writer: a torn last line never swallows the next batch', async () => {
+  const d = dir()
+  const log = join(d, 'n.jsonl')
+  writeFileSync(log, line(1) + line(2).slice(0, 25))
+  const disp = new Dispatcher({ notify: notify(log) })
+  const results = await Promise.all([disp.dispatch(payload(3)), disp.dispatch(payload(4))])
+  assert.ok(results.every((r) => r.logAppended))
+  const store = CursorStore.open(join(d, 'c.json'), log).store
+  // cursor is created at the end; read the whole file through a second store at 0
+  writeFileSync(join(d, 'c0.json'), JSON.stringify({ offset: 0 }))
+  const r = await readNewBatches(log, CursorStore.open(join(d, 'c0.json'), log).store)
+  assert.deepEqual([ids(r).sort(), r.skippedLines], [['d1', 'd3', 'd4'], 1])
+  assert.equal(store.current, statSync(log).size)
+})
+
+test('writer: a failed write is retried, then counted', async () => {
+  const d = dir()
+  writeFileSync(join(d, 'blocker'), 'x')
+  const warnings = []
+  const disp = new Dispatcher({ notify: notify(join(d, 'blocker', 'n.jsonl')), onWarning: (m) => warnings.push(m) })
+  const r = await disp.dispatch(payload(1))
+  assert.equal(r.logAppended, false)
+  assert.equal(disp.logHealth().failedAppends, 1)
+  assert.equal(warnings.length, 1)
+})
+
+test('monitor health: each problem is told apart from a quiet monitor', () => {
+  const now = 1_000_000_000
+  const live = (over = {}) => ({ pid: 1, startedAt: now, updatedAt: now, connectionState: 'connected', lastActivityAt: now, reconnectAttempts: 0, ...over })
+  assert.deepEqual([monitorHealth(live(), now).ok, monitorHealth(live(), now).problem], [true, null])
+  assert.equal(monitorHealth(null, now).problem, 'not-running')
+  assert.equal(monitorHealth(live({ updatedAt: now - 16 * 60_000 }), now).problem, 'not-reporting')
+  assert.equal(monitorHealth(live({ connectionState: 'logged_out' }), now).problem, 'logged-out')
+  assert.equal(monitorHealth(live({ connectionState: 'conflict' }), now).problem, 'session-conflict')
+  assert.equal(monitorHealth(live({ connectionState: 'connecting' }), now).problem, 'not-connected')
+  assert.equal(monitorHealth(live({ log: { failedAppends: 2, lastFailedAt: now, lastOkAt: now - 5 } }), now).problem, 'log-write-failing')
+  const recovered = monitorHealth(live({ log: { failedAppends: 2, lastFailedAt: now - 5, lastOkAt: now } }), now)
+  assert.deepEqual([recovered.ok, recovered.failedLogWrites], [true, 2])
+})

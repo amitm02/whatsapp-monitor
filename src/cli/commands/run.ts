@@ -233,6 +233,21 @@ export const runCommand = new Command('run')
         if (result) {
           logFlushResult(logInfo, result)
         }
+        // The log is the delivery path for pull consumers: a batch that did
+        // not reach it is lost to them. Publish it in the runtime state at
+        // once (the connector reports it) and alert the operator.
+        if (result && !result.logAppended) {
+          syncRuntimeState()
+          if (errorAlertsResolved.enabled) {
+            void errorAlerter
+              .fire(
+                'logWriteFailed',
+                `A message batch could not be written to the notification log (${notifyResolved.logFile}): ${result.logError ?? 'unknown error'}. Pull consumers will never see it. Check disk space and permissions.`,
+                { failedAppends: dispatcher.logHealth().failedAppends }
+              )
+              .catch((err) => logInfo(`error-alert fire threw: ${formatError(err)}`))
+          }
+        }
         // Update dispatch-failure counter. 'disabled' mode never "fails" —
         // we only track real dispatches (spawnError, timeout, non-zero exit).
         const threshold = errorAlertsResolved.triggers.dispatchFailuresAfter
@@ -297,6 +312,7 @@ export const runCommand = new Command('run')
         lastActivityAt: client.getLastActivityAt(),
         reconnectAttempts: client.getReconnectAttempts(),
         media,
+        log: dispatcher.logHealth(),
       })
     }
     syncRuntimeState()

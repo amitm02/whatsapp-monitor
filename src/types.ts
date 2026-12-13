@@ -40,6 +40,7 @@ export type ErrorAlertKind =
   | 'extendedDisconnect'
   | 'dispatchFailures'
   | 'notLinked'
+  | 'logWriteFailed'
   | 'test'
 
 export interface ErrorAlertsConfig {

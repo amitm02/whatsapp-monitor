@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs'
+import { createHash } from 'crypto'
+import { chmodSync, closeSync, existsSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from 'fs'
 import { open, stat } from 'fs/promises'
 import { dirname, join } from 'path'
 
@@ -9,11 +10,20 @@ import { dirname, join } from 'path'
  * The saved cursor lives in a file of its own and only ever moves forward;
  * nothing behind it is ever served, so the log's history before the cursor
  * was created stays private to this machine.
+ *
+ * Beside the offset the cursor file keeps an "anchor": a hash of the log bytes
+ * just before the offset. If the log is ever replaced or rewritten, the anchor
+ * no longer matches and the tools refuse with a fixed error, instead of
+ * resuming at a position that means something else in the new file.
  */
 
 const NEWLINE = 0x0a
 /** How much of the log one call may read. Far above what the caps below can return. */
 const READ_WINDOW_BYTES = 4 * 1024 * 1024
+/** A single log line up to this size is still read (alone) and served shortened; a longer one is passed over and counted. */
+const MAX_LINE_BYTES = 32 * 1024 * 1024
+/** How many bytes before the offset the anchor hash covers. */
+const ANCHOR_BYTES = 256
 export const DEFAULT_BATCH_LIMIT = 20
 export const MAX_BATCH_LIMIT = 50
 /** Budget for the batches' JSON in one result (Claude's tool-result limit is about 150,000 characters). */
@@ -26,7 +36,7 @@ export type BatchErrorCode =
   | 'cursor-past-end'
   | 'cursor-not-on-line-boundary'
   | 'log-smaller-than-cursor'
-  | 'log-line-too-large'
+  | 'log-replaced'
   | 'log-unreadable'
   | 'cursor-file-unwritable'
 
@@ -41,8 +51,8 @@ export const BATCH_ERROR_TEXT: Record<BatchErrorCode, string> = {
   'cursor-behind-saved': 'That cursor is behind the saved one. Nothing before the saved cursor is served.',
   'cursor-past-end': 'That cursor is past the end of the log.',
   'cursor-not-on-line-boundary': 'That cursor is not a position returned by get_new_batches.',
-  'log-smaller-than-cursor': 'The message log is smaller than the saved cursor (it was replaced or trimmed). The owner must reset the cursor file on the Mac.',
-  'log-line-too-large': 'A log entry is too large to serve.',
+  'log-smaller-than-cursor': 'The message log is smaller than the saved cursor (it was replaced or trimmed). Tell the owner: the cursor file on the monitor machine must be reset.',
+  'log-replaced': 'The message log is not the one the saved cursor was made for (it was replaced or rewritten). Tell the owner: the cursor file on the monitor machine must be reset.',
   'log-unreadable': 'The message log could not be read.',
   'cursor-file-unwritable': 'The cursor could not be saved.',
 }
@@ -50,33 +60,47 @@ export const BATCH_ERROR_TEXT: Record<BatchErrorCode, string> = {
 /** The saved cursor. One process owns the file; writes are atomic and mode 0600. */
 export class CursorStore {
   private offset: number
+  private anchorHash: string | null
 
   private constructor(
     readonly file: string,
     offset: number,
+    anchor: string | null,
   ) {
     this.offset = offset
+    this.anchorHash = anchor
   }
 
   /**
    * Load the cursor, or create it at the END of the current log when the file
-   * does not exist yet (so only batches logged from now on are served). A
-   * cursor file that exists but cannot be understood is an error: guessing
-   * would either replay history or skip messages.
+   * does not exist yet (so only batches logged from now on are served). "End"
+   * is the start of the last unfinished line, if the monitor is in the middle
+   * of writing one. A cursor file that exists but cannot be understood is an
+   * error: guessing would either replay history or skip messages.
+   *
+   * A file written before anchors existed has only an offset; it is used as
+   * it is and gets its anchor at the next commit.
    */
   static open(file: string, logFile: string): { store: CursorStore; created: boolean } {
     if (existsSync(file)) {
-      const parsed = JSON.parse(readFileSync(file, 'utf-8')) as { offset?: unknown }
+      const parsed = JSON.parse(readFileSync(file, 'utf-8')) as { offset?: unknown; anchor?: unknown }
       if (!isOffset(parsed?.offset)) throw new Error('no valid "offset" in it')
-      return { store: new CursorStore(file, parsed.offset), created: false }
+      const anchor = typeof parsed.anchor === 'string' && /^[0-9a-f]{64}$/.test(parsed.anchor) ? parsed.anchor : null
+      return { store: new CursorStore(file, parsed.offset, anchor), created: false }
     }
-    let size = 0
+    let offset = 0
     try {
-      size = statSync(logFile).size
+      offset = lastLineBoundary(logFile, statSync(logFile).size)
     } catch {
-      size = 0
+      offset = 0
     }
-    const store = new CursorStore(file, size)
+    let anchor: string | null = null
+    try {
+      anchor = anchorAt(logFile, offset)
+    } catch {
+      anchor = null
+    }
+    const store = new CursorStore(file, offset, anchor)
     store.persist()
     return { store, created: true }
   }
@@ -85,15 +109,22 @@ export class CursorStore {
     return this.offset
   }
 
+  /** Hash of the log bytes just before the saved offset; null at offset 0 or for a file from before anchors. */
+  get anchor(): string | null {
+    return this.anchorHash
+  }
+
   /** Move forward to `offset`. A value at or behind the saved one changes nothing. */
-  advance(offset: number): boolean {
+  advance(offset: number, anchor: string | null): boolean {
     if (offset <= this.offset) return false
-    const previous = this.offset
+    const previous = { offset: this.offset, anchor: this.anchorHash }
     this.offset = offset
+    this.anchorHash = anchor
     try {
       this.persist()
     } catch {
-      this.offset = previous
+      this.offset = previous.offset
+      this.anchorHash = previous.anchor
       throw new BatchError('cursor-file-unwritable')
     }
     return true
@@ -101,10 +132,72 @@ export class CursorStore {
 
   private persist(): void {
     const tmp = join(dirname(this.file), `.mcp-cursor.${process.pid}.tmp`)
-    writeFileSync(tmp, `${JSON.stringify({ offset: this.offset, updatedAt: new Date().toISOString() })}\n`, { mode: 0o600 })
+    const body: Record<string, unknown> = { offset: this.offset, updatedAt: new Date().toISOString() }
+    if (this.anchorHash) body.anchor = this.anchorHash
+    writeFileSync(tmp, `${JSON.stringify(body)}\n`, { mode: 0o600 })
     chmodSync(tmp, 0o600)
     renameSync(tmp, this.file)
   }
+}
+
+/** The byte after the last newline at or before `size`: where the last unfinished line starts (0 if there is no newline). */
+function lastLineBoundary(logFile: string, size: number): number {
+  if (size === 0) return 0
+  const fd = openSync(logFile, 'r')
+  try {
+    const chunk = Buffer.alloc(64 * 1024)
+    let end = size
+    while (end > 0) {
+      const start = Math.max(0, end - chunk.length)
+      const got = readSync(fd, chunk, 0, end - start, start)
+      const nl = chunk.subarray(0, got).lastIndexOf(NEWLINE)
+      if (nl !== -1) return start + nl + 1
+      end = start
+    }
+    return 0
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** sha256 of the (up to) ANCHOR_BYTES log bytes that end at `offset`; null at offset 0. */
+function anchorAt(logFile: string, offset: number): string | null {
+  if (offset === 0) return null
+  const start = Math.max(0, offset - ANCHOR_BYTES)
+  const buf = Buffer.alloc(offset - start)
+  const fd = openSync(logFile, 'r')
+  try {
+    const got = readSync(fd, buf, 0, buf.length, start)
+    return createHash('sha256').update(buf.subarray(0, got)).digest('hex')
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/**
+ * The saved cursor must still describe this log: inside it, at the start of
+ * a line, and (when it has an anchor) preceded by the same bytes as when it
+ * was saved. Returns the log size.
+ */
+async function checkSavedCursor(logFile: string, store: CursorStore): Promise<number> {
+  let size: number
+  try {
+    size = await checkPosition(logFile, store.current)
+  } catch (err) {
+    if (err instanceof BatchError && err.code === 'cursor-past-end') throw new BatchError('log-smaller-than-cursor')
+    if (err instanceof BatchError && err.code === 'cursor-not-on-line-boundary') throw new BatchError('log-replaced')
+    throw err
+  }
+  if (store.current > 0 && store.anchor) {
+    let now: string | null
+    try {
+      now = anchorAt(logFile, store.current)
+    } catch {
+      throw new BatchError('log-unreadable')
+    }
+    if (now !== store.anchor) throw new BatchError('log-replaced')
+  }
+  return size
 }
 
 function isOffset(v: unknown): v is number {
@@ -169,16 +262,8 @@ export async function readNewBatches(
   const limit = Math.min(Math.max(1, Math.floor(opts.limit ?? DEFAULT_BATCH_LIMIT)), MAX_BATCH_LIMIT)
   const maxChars = opts.maxChars ?? MAX_RESULT_CHARS
 
-  let size: number
-  try {
-    size = await checkPosition(logFile, from)
-  } catch (err) {
-    // The saved cursor itself no longer fits the log: say that, not "your cursor is wrong".
-    if (err instanceof BatchError && err.code === 'cursor-past-end' && from === saved) {
-      throw new BatchError('log-smaller-than-cursor')
-    }
-    throw err
-  }
+  let size = await checkSavedCursor(logFile, store)
+  if (from !== saved) size = await checkPosition(logFile, from)
 
   const batches: unknown[] = []
   let next = from
@@ -186,19 +271,33 @@ export async function readNewBatches(
   let skippedLines = 0
   let hasMore = false
 
+  /** Handle one complete log line. 'full' = it does not fit this result any more and was not taken. */
+  const take = (line: string): 'blank' | 'invalid' | 'added' | 'full' => {
+    if (line.trim() === '') return 'blank'
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch {
+      // Deliberately no error detail: JSON errors quote the input, which is message text.
+      return 'invalid'
+    }
+    let batch = sanitizeBatch(parsed)
+    let json = JSON.stringify(batch)
+    if (chars + json.length > maxChars) {
+      if (batches.length > 0) return 'full'
+      // One batch alone is over the budget: shorten it rather than block the cursor forever.
+      batch = shrinkBatch(batch, maxChars)
+      json = JSON.stringify(batch)
+    }
+    batches.push(batch)
+    chars += json.length
+    return 'added'
+  }
+
   if (size > from) {
     const len = Math.min(size - from, READ_WINDOW_BYTES)
     const buf = Buffer.allocUnsafe(len)
-    let got = 0
-    let fh
-    try {
-      fh = await open(logFile, 'r')
-      got = (await fh.read(buf, 0, len, from)).bytesRead
-    } catch {
-      throw new BatchError('log-unreadable')
-    } finally {
-      await fh?.close()
-    }
+    const got = await readAt(logFile, buf, from)
 
     let pos = 0
     for (;;) {
@@ -210,46 +309,75 @@ export async function readNewBatches(
         hasMore = true
         break
       }
-      const line = buf.toString('utf-8', pos, nl)
-      const lineEnd = from + nl + 1
-      if (line.trim() === '') {
-        pos = nl + 1
-        next = lineEnd
-        continue
+      const outcome = take(buf.toString('utf-8', pos, nl))
+      if (outcome === 'full') {
+        hasMore = true
+        break
       }
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(line)
-      } catch {
-        // Deliberately no error detail: JSON errors quote the input, which is message text.
-        skippedLines++
-        pos = nl + 1
-        next = lineEnd
-        continue
-      }
-      let batch = sanitizeBatch(parsed)
-      let json = JSON.stringify(batch)
-      if (chars + json.length > maxChars) {
-        if (batches.length > 0) {
-          hasMore = true
-          break
-        }
-        // One batch alone is over the budget: shorten it rather than block the cursor forever.
-        batch = shrinkBatch(batch, maxChars)
-        json = JSON.stringify(batch)
-      }
-      batches.push(batch)
-      chars += json.length
+      if (outcome === 'invalid') skippedLines++
       pos = nl + 1
-      next = lineEnd
+      next = from + nl + 1
     }
+
     if (!hasMore && from + got < size && next < size) {
-      if (next === from && batches.length === 0 && skippedLines === 0) throw new BatchError('log-line-too-large')
-      hasMore = true
+      if (next === from) {
+        // Not one complete line in the whole window: a single line bigger
+        // than the window. Never an error (that would block the cursor for
+        // good): find where it ends, then serve it alone, or pass over it.
+        const end = await findNewline(logFile, from + got, size)
+        if (end !== -1) {
+          const lineBytes = end - from
+          if (lineBytes > MAX_LINE_BYTES) {
+            skippedLines++
+          } else {
+            const whole = Buffer.allocUnsafe(lineBytes)
+            const n = await readAt(logFile, whole, from)
+            if (take(whole.toString('utf-8', 0, n)) === 'invalid') skippedLines++
+          }
+          next = end + 1
+          hasMore = next < size
+        }
+        // No newline yet: the monitor is still writing that line. Nothing to serve for now.
+      } else {
+        hasMore = true
+      }
     }
   }
 
   return { batches, count: batches.length, hasMore, nextCursor: String(next), skippedLines }
+}
+
+/** Read into `buf` from `position`; returns the bytes read. */
+async function readAt(logFile: string, buf: Buffer, position: number): Promise<number> {
+  let fh
+  try {
+    fh = await open(logFile, 'r')
+    let total = 0
+    while (total < buf.length) {
+      const { bytesRead } = await fh.read(buf, total, buf.length - total, position + total)
+      if (bytesRead === 0) break
+      total += bytesRead
+    }
+    return total
+  } catch {
+    throw new BatchError('log-unreadable')
+  } finally {
+    await fh?.close()
+  }
+}
+
+/** Absolute position of the first newline in [start, size), or -1. */
+async function findNewline(logFile: string, start: number, size: number): Promise<number> {
+  const chunk = Buffer.allocUnsafe(1024 * 1024)
+  let at = start
+  while (at < size) {
+    const got = await readAt(logFile, chunk.subarray(0, Math.min(chunk.length, size - at)), at)
+    if (got === 0) break
+    const nl = chunk.subarray(0, got).indexOf(NEWLINE)
+    if (nl !== -1) return at + nl
+    at += got
+  }
+  return -1
 }
 
 /** Save `cursor` as the position the caller has finished reading. Never moves backwards. */
@@ -260,8 +388,16 @@ export async function commitCursor(
 ): Promise<{ cursor: string; moved: boolean }> {
   const offset = parseCursor(cursor)
   if (offset <= store.current) return { cursor: String(store.current), moved: false }
+  // A position from before the log was replaced must not be saved against the new file.
+  await checkSavedCursor(logFile, store)
   await checkPosition(logFile, offset)
-  const moved = store.advance(offset)
+  let anchor: string | null
+  try {
+    anchor = anchorAt(logFile, offset)
+  } catch {
+    throw new BatchError('log-unreadable')
+  }
+  const moved = store.advance(offset, anchor)
   return { cursor: String(store.current), moved }
 }
 

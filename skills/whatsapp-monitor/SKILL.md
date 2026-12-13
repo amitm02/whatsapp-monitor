@@ -620,7 +620,7 @@ Setting both `command` and `kind` is a config error — the loader rejects it wi
 
 ```jsonc
 {
-  "kind": "conflict",           // one of: conflict, loggedOut, extendedDisconnect, dispatchFailures, notLinked, test
+  "kind": "conflict",           // one of: conflict, loggedOut, extendedDisconnect, dispatchFailures, notLinked, logWriteFailed, test
   "message": "WhatsApp Web stream conflict (status 440): another linked device has taken over…",
   "timestamp": 1713300000000,
   "details": {                  // kind-specific fields

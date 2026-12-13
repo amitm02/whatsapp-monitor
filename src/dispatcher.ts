@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'child_process'
-import { appendFile, mkdir, readFile } from 'fs/promises'
+import { appendFile, mkdir, open, readFile } from 'fs/promises'
 import { dirname } from 'path'
 import type { NotificationPayload, ResolvedNotify } from './types.js'
 
@@ -36,12 +36,36 @@ export interface DispatchResult {
 
 const QUEUE_DEPTH_WARNING = 5
 const SIGKILL_GRACE_MS = 2000
+/** Waits before the 2nd and 3rd attempt to append a line to the notification log. */
+const LOG_APPEND_RETRY_DELAYS_MS = [200, 1000]
+
+/** True when the file exists, is not empty and its last byte is not a newline (a write was cut short). */
+async function endsWithoutNewline(file: string): Promise<boolean> {
+  let fh
+  try {
+    fh = await open(file, 'r')
+    const { size } = await fh.stat()
+    if (size === 0) return false
+    const b = Buffer.alloc(1)
+    await fh.read(b, 0, 1, size - 1)
+    return b[0] !== 0x0a
+  } catch {
+    return false
+  } finally {
+    await fh?.close()
+  }
+}
 
 export class Dispatcher {
   private readonly opts: DispatcherOptions
   private readonly queues = new Map<string, ChatQueue>()
   private readonly children = new Set<ChildProcess>()
   private logReady: Promise<void> | null = null
+  private logChain: Promise<void> = Promise.resolve()
+  private logTailTorn = false
+  private failedAppends = 0
+  private lastAppendFailedAt: number | null = null
+  private lastAppendOkAt: number | null = null
   private closed = false
 
   constructor(opts: DispatcherOptions) {
@@ -256,21 +280,60 @@ export class Dispatcher {
     }
   }
 
-  private async appendLog(line: string): Promise<{ ok: boolean; error: string | null }> {
-    if (!this.logReady) {
-      this.logReady = mkdir(dirname(this.opts.notify.logFile), { recursive: true }).then(() => undefined)
-    }
-    try {
-      await this.logReady
-      await appendFile(this.opts.notify.logFile, line + '\n', 'utf-8')
-      return { ok: true, error: null }
-    } catch (err) {
-      const msg = formatError(err)
-      if (this.opts.onWarning) {
-        this.opts.onWarning(`Failed to append to notify log: ${msg}`)
+  /** Log-write health since start, for the runtime state (`get_status` / `get_new_batches` report it). */
+  logHealth(): { failedAppends: number; lastFailedAt: number | null; lastOkAt: number | null } {
+    return { failedAppends: this.failedAppends, lastFailedAt: this.lastAppendFailedAt, lastOkAt: this.lastAppendOkAt }
+  }
+
+  /**
+   * Append one line to the notification log. The log is the delivery path
+   * for pull consumers (the MCP connector), so a failed write is retried, and
+   * counted when it still fails. Appends run one at a time: after a failed or
+   * partial write the next line starts with a newline, so it can never be
+   * glued onto a torn one.
+   */
+  private appendLog(line: string): Promise<{ ok: boolean; error: string | null }> {
+    const run = this.logChain.then(() => this.appendLogNow(line))
+    this.logChain = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
+  }
+
+  private async appendLogNow(line: string): Promise<{ ok: boolean; error: string | null }> {
+    const file = this.opts.notify.logFile
+    let lastError = 'unknown error'
+    for (let attempt = 0; attempt <= LOG_APPEND_RETRY_DELAYS_MS.length; attempt++) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, LOG_APPEND_RETRY_DELAYS_MS[attempt - 1]))
+      try {
+        if (!this.logReady) {
+          // First write (or first after a failure): make the directory, and
+          // see whether an earlier process left a line cut short.
+          this.logReady = mkdir(dirname(file), { recursive: true })
+            .then(() => endsWithoutNewline(file))
+            .then((torn) => {
+              if (torn) this.logTailTorn = true
+            })
+        }
+        await this.logReady
+        await appendFile(file, (this.logTailTorn ? '\n' : '') + line + '\n', 'utf-8')
+        this.logTailTorn = false
+        this.lastAppendOkAt = Date.now()
+        return { ok: true, error: null }
+      } catch (err) {
+        lastError = formatError(err)
+        // Part of the line may be on disk (the next attempt re-checks the tail),
+        // and a failed mkdir must be tried again, not remembered.
+        this.logReady = null
       }
-      return { ok: false, error: msg }
     }
+    this.failedAppends++
+    this.lastAppendFailedAt = Date.now()
+    if (this.opts.onWarning) {
+      this.opts.onWarning(`Failed to append to notify log after ${LOG_APPEND_RETRY_DELAYS_MS.length + 1} attempts: ${lastError}`)
+    }
+    return { ok: false, error: lastError }
   }
 
   private execChild(params: {

@@ -23,7 +23,8 @@
     "dev": "tsc --watch",
     "start": "node bin/whatsapp-monitor.js",
     "clean": "rm -rf dist",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "test": "npm run build && node --test test/*.test.mjs"
   },
   "keywords": [
     "whatsapp",

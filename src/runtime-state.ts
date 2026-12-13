@@ -25,6 +25,12 @@ export interface RuntimeState {
     address: string | null
     error?: string
   }
+  /** Notification-log writes since start. The log is what pull consumers read, so a failed write is a lost batch. */
+  log?: {
+    failedAppends: number
+    lastFailedAt: number | null
+    lastOkAt: number | null
+  }
 }
 
 function isProcessAlive(pid: number): boolean {
