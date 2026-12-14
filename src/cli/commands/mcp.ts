@@ -53,7 +53,7 @@ function readAllowCidrs(configFile: string): ParsedCidr[] {
  * WhatsApp, never takes the run lock, and only reads local state files.
  */
 export const mcpCommand = new Command('mcp')
-  .description('Serve a read-only MCP endpoint (status + new message batches) on loopback, for use behind an HTTPS tunnel.')
+  .description('Serve a read-only MCP endpoint (status, new message batches, look-back at logged messages) on loopback, for use behind an HTTPS tunnel.')
   .option('--port <port>', 'TCP port to listen on', '8767')
   .option('--host <host>', 'Bind address (loopback only)', '127.0.0.1')
   .option('--key-file <path>', 'File holding the API key (mode 0600)', DEFAULT_KEY_FILE)
@@ -101,7 +101,8 @@ export const mcpCommand = new Command('mcp')
     }
 
     // The read position for get_new_batches. First start: created at the end of
-    // the log as it is now, so history is never served.
+    // the log as it is now, so the pull starts with what is logged from now on.
+    // (The look-back tools read the whole log file regardless of this.)
     let cursor: CursorStore
     try {
       const opened = CursorStore.open(options.cursorFile, options.logFile)
@@ -137,7 +138,7 @@ export const mcpCommand = new Command('mcp')
     try {
       const addr = await server.start()
       log(
-        `listening on ${addr} (path /mcp, tools: get_status get_new_batches commit_cursor, key file: ${options.keyFile}, ` +
+        `listening on ${addr} (path /mcp, tools: get_status get_new_batches commit_cursor list_chats get_messages search_messages, key file: ${options.keyFile}, ` +
           `allow-list: ${allowCidrs.length > 0 ? `${allowCidrs.length} range(s)` : 'off'}, logs: ${options.logDir}/mcp-{access,refused}.log)`,
       )
     } catch (err) {

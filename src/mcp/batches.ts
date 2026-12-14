@@ -8,8 +8,8 @@ import { dirname, join } from 'path'
  *
  * A cursor is a byte offset into the JSONL log, always on a line boundary.
  * The saved cursor lives in a file of its own and only ever moves forward;
- * nothing behind it is ever served, so the log's history before the cursor
- * was created stays private to this machine.
+ * `get_new_batches` never serves anything behind it. (The look-back tools in
+ * history.ts read the whole log file and do not use the cursor at all.)
  *
  * Beside the offset the cursor file keeps an "anchor": a hash of the log bytes
  * just before the offset. If the log is ever replaced or rewritten, the anchor
@@ -39,6 +39,10 @@ export type BatchErrorCode =
   | 'log-replaced'
   | 'log-unreadable'
   | 'cursor-file-unwritable'
+  | 'bad-time'
+  | 'bad-range'
+  | 'bad-page'
+  | 'bad-query'
 
 export class BatchError extends Error {
   constructor(readonly code: BatchErrorCode) {
@@ -55,6 +59,10 @@ export const BATCH_ERROR_TEXT: Record<BatchErrorCode, string> = {
   'log-replaced': 'The message log is not the one the saved cursor was made for (it was replaced or rewritten). Tell the owner: the cursor file on the monitor machine must be reset.',
   'log-unreadable': 'The message log could not be read.',
   'cursor-file-unwritable': 'The cursor could not be saved.',
+  'bad-time': 'since/until must be ISO 8601 with an offset (2026-12-14T09:00:00+02:00, or ...Z) or a bare date (2026-12-14, read as a UTC day).',
+  'bad-range': 'since is later than until.',
+  'bad-page': 'before is not a nextBefore value returned by an earlier call.',
+  'bad-query': 'query must contain at least one word (at most 200 characters).',
 }
 
 /** The saved cursor. One process owns the file; writes are atomic and mode 0600. */
@@ -434,7 +442,7 @@ function pick(src: unknown, fields: readonly string[]): Obj {
   return out
 }
 
-function sanitizeBatch(raw: unknown): Obj {
+export function sanitizeBatch(raw: unknown): Obj {
   const out = pick(raw, BATCH_FIELDS)
   const messages = (raw as Obj | null)?.messages
   out.messages = Array.isArray(messages)

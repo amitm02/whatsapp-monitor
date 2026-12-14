@@ -177,3 +177,88 @@ test('monitor health: each problem is told apart from a quiet monitor', () => {
   const recovered = monitorHealth(live({ log: { failedAppends: 2, lastFailedAt: now - 5, lastOkAt: now } }), now)
   assert.deepEqual([recovered.ok, recovered.failedLogWrites], [true, 2])
 })
+
+// ---- look-back tools (history.ts) -------------------------------------------
+const T0 = Date.parse('2026-12-14T08:00:00Z')
+const hline = (i, chatName, msgs, extra = {}) =>
+  `${JSON.stringify({
+    deliveryId: `h${i}`,
+    chatId: `${chatName.toLowerCase().replace(/\W/g, '')}@x`,
+    chatName,
+    isGroup: false,
+    messages: msgs.map((m, j) => ({ id: `h${i}-${j}`, timestamp: T0 + i * 60_000 + j * 1000, senderName: chatName, fromMe: false, type: 'text', rawMessage: { secret: 1 }, senderAlt: 'alt@lid', ...m })),
+    localPath: '/x',
+    ...extra,
+  })}\n`
+const texts = (r) => r.batches.flatMap((b) => b.messages.map((m) => m.text))
+const historyLog = () =>
+  hline(0, 'Shiran', [{ text: 'בוקר טוב' }, { text: 'הצעת מחיר לביטוח נסיעות: 480 ש"ח' }]) +
+  hline(1, 'Family Group', [{ text: 'Dinner at 8?', senderName: 'Dana' }, { text: 'ok', senderName: 'Me', fromMe: true }], { isGroup: true }) +
+  'not json\n' +
+  hline(2, 'Shiran', [{ text: '', type: 'document', media: { mediaId: 'abc', mediaType: 'document', filename: 'Quote-Harel.pdf', localPath: '/secret', mediaUrl: 'http://x' } }]) +
+  hline(3, 'Family Group', [{ text: 'Running late', senderName: 'Dana' }], { isGroup: true })
+
+test('look-back: reads behind the cursor, never changes the cursor file, serves whitelisted fields only', async () => {
+  const { readHistory, listChats } = await import('../dist/mcp/history.js')
+  const { log, cur, store } = fresh(historyLog())
+  const cursorBefore = readFileSync(cur)
+  assert.equal((await readNewBatches(log, store)).count, 0, 'everything is behind the cursor')
+
+  const all = await readHistory(log)
+  assert.deepEqual([all.messageCount, all.hasMore, all.nextBefore, all.skippedLines], [6, false, null, 1])
+  const doc = all.batches[2].messages[0]
+  assert.deepEqual([doc.media.filename, doc.media.localPath, doc.media.mediaUrl, doc.rawMessage, doc.senderAlt], ['Quote-Harel.pdf', undefined, undefined, undefined, undefined])
+  assert.equal(all.batches[0].localPath, undefined)
+  assert.equal(all.batches[0].messages[0].time, '2026-12-14T08:00:00.000Z')
+
+  const chats = await listChats(log)
+  assert.deepEqual(chats.chats.map((c) => [c.chatName, c.messageCount]), [['Family Group', 3], ['Shiran', 3]])
+  assert.deepEqual(readFileSync(cur), cursorBefore)
+  assert.equal(store.current, statSync(log).size)
+})
+
+test('look-back: chat, sender, time range and word search', async () => {
+  const { readHistory, listChats, parseTime } = await import('../dist/mcp/history.js')
+  const { log } = fresh(historyLog())
+  assert.deepEqual(texts(await readHistory(log, { chat: 'shir' })), ['בוקר טוב', 'הצעת מחיר לביטוח נסיעות: 480 ש"ח', ''])
+  assert.deepEqual(texts(await readHistory(log, { chat: 'familygroup@x' })).length, 3)
+  assert.deepEqual(texts(await readHistory(log, { sender: 'dana' })), ['Dinner at 8?', 'Running late'])
+  // Hebrew words in any order; the chat name counts as searchable text
+  assert.deepEqual(texts(await readHistory(log, { query: 'ביטוח הצעת' })), ['הצעת מחיר לביטוח נסיעות: 480 ש"ח'])
+  assert.deepEqual(texts(await readHistory(log, { query: 'shiran 480' })).length, 1)
+  // an attachment is found by its file name
+  assert.equal((await readHistory(log, { query: 'harel' })).batches[0].messages[0].media.filename, 'Quote-Harel.pdf')
+  assert.equal((await readHistory(log, { query: 'nothing-like-this' })).messageCount, 0)
+  // per-message time bounds, inclusive, with an offset
+  const r = await readHistory(log, { since: parseTime('2026-12-14T10:00:01+02:00', 'since'), until: parseTime('2026-12-14T10:01:00+02:00', 'until') })
+  assert.deepEqual(texts(r), ['הצעת מחיר לביטוח נסיעות: 480 ש"ח', 'Dinner at 8?'])
+  assert.equal((await readHistory(log, { since: parseTime('2026-12-15', 'since') })).messageCount, 0)
+  assert.equal((await readHistory(log, { until: parseTime('2026-12-14', 'until') })).messageCount, 6)
+  assert.equal((await listChats(log, { query: 'fam' })).count, 1)
+  assert.equal((await listChats(log, { since: T0 + 3 * 60_000 })).chats[0].messageCount, 1)
+})
+
+test('look-back: newest first, paging back with nextBefore, size cap, bad input', async () => {
+  const { readHistory, parseTime, parseBefore } = await import('../dist/mcp/history.js')
+  const { log } = fresh(historyLog())
+  const p1 = await readHistory(log, { limit: 4 })
+  assert.deepEqual([texts(p1), p1.hasMore], [['Dinner at 8?', 'ok', '', 'Running late'], true])
+  const p2 = await readHistory(log, { limit: 4, before: parseBefore(p1.nextBefore) })
+  assert.deepEqual([texts(p2), p2.hasMore, p2.nextBefore], [['בוקר טוב', 'הצעת מחיר לביטוח נסיעות: 480 ש"ח'], false, null])
+  // the size cap drops the oldest and says so; one oversized message is shortened, not lost
+  const small = await readHistory(log, { maxChars: 700 })
+  assert.ok(small.hasMore && small.messageCount < 6 && texts(small).at(-1) === 'Running late')
+  const big = fresh(hline(0, 'Shiran', [{ text: 'x'.repeat(300_000) }]))
+  const one = await readHistory(big.log)
+  assert.deepEqual([one.messageCount, one.batches[0].messages[0].textTruncated], [1, true])
+  assert.ok(JSON.stringify(one).length <= 90_000)
+  // a line still being written is not served; a missing log is an empty result
+  appendFileSync(log, hline(4, 'Shiran', [{ text: 'half' }]).slice(0, -1))
+  assert.equal((await readHistory(log, { query: 'half' })).messageCount, 0)
+  assert.equal((await readHistory(join(dir(), 'none.jsonl'))).messageCount, 0)
+  assert.throws(() => parseTime('2026-12-14T10:00:00', 'since'), code('bad-time'))
+  assert.throws(() => parseTime('yesterday', 'since'), code('bad-time'))
+  assert.throws(() => parseBefore('12'), code('bad-page'))
+  await assert.rejects(readHistory(log, { query: '   ' }), code('bad-query'))
+  await assert.rejects(readHistory(log, { since: 2, until: 1 }), code('bad-range'))
+})
