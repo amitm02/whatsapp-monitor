@@ -262,3 +262,20 @@ test('look-back: newest first, paging back with nextBefore, size cap, bad input'
   await assert.rejects(readHistory(log, { query: '   ' }), code('bad-query'))
   await assert.rejects(readHistory(log, { since: 2, until: 1 }), code('bad-range'))
 })
+
+test('look-back: a one-to-one chat has no chatName in the log and is found by the other person\'s name', async () => {
+  const { readHistory, listChats } = await import('../dist/mcp/history.js')
+  const dm = (i, msgs) => hline(i, 'x', msgs, { chatId: '111@s.whatsapp.net', chatName: undefined })
+  const { log } = fresh(
+    dm(0, [{ text: 'my question', senderName: 'Me', fromMe: true }]) +
+      dm(1, [{ text: 'the quote is 480', senderName: 'Shiran Levi' }]) +
+      dm(2, [{ text: 'thanks', senderName: 'Me (Amit)', fromMe: true }]) +
+      hline(3, 'Family Group', [{ text: 'hi', senderName: 'Shiran Levi' }], { isGroup: true }),
+  )
+  const r = await readHistory(log, { chat: 'shiran' })
+  assert.deepEqual(texts(r), ['my question', 'the quote is 480', 'thanks'], 'both sides, own-only batches included, the group left out')
+  assert.ok(r.batches.every((b) => b.chatName === 'Shiran Levi'))
+  assert.deepEqual(texts(await readHistory(log, { sender: 'shiran' })), ['the quote is 480', 'hi'])
+  assert.deepEqual(texts(await readHistory(log, { query: 'shiran thanks' })), ['thanks'])
+  assert.deepEqual((await listChats(log, { query: 'levi' })).chats.map((c) => [c.chatName, c.messageCount]), [['Shiran Levi', 3]])
+})

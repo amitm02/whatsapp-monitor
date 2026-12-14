@@ -212,8 +212,35 @@ function checkRange(f: { since?: number; until?: number }): void {
   if (f.since !== undefined && f.until !== undefined && f.since > f.until) throw new BatchError('bad-range')
 }
 
-function chatMatches(raw: Obj, wanted: string): boolean {
-  if (norm(raw.chatName).includes(wanted)) return true
+/**
+ * One-to-one chats are logged without a `chatName`: the only name the log has
+ * for them is the other person's `senderName` on the messages that person
+ * wrote. This collects it per chat (the latest one wins), so "the chat with
+ * Dana" can be found by name, including the batches that hold only the
+ * owner's own messages.
+ */
+async function contactNames(logFile: string): Promise<Map<string, string>> {
+  const names = new Map<string, string>()
+  await scanLog(logFile, (raw) => {
+    if (typeof raw.chatId !== 'string' || raw.isGroup === true) return
+    if (typeof raw.chatName === 'string' && raw.chatName !== '') return
+    for (const m of Array.isArray(raw.messages) ? (raw.messages as (Obj | null)[]) : []) {
+      if (m && typeof m === 'object' && m.fromMe !== true && typeof m.senderName === 'string' && m.senderName !== '') {
+        names.set(raw.chatId, m.senderName)
+      }
+    }
+  })
+  return names
+}
+
+/** The chat's own name, or for a one-to-one chat without one, the other person's name. */
+function chatNameOf(raw: Obj, names: Map<string, string>): string | null {
+  if (typeof raw.chatName === 'string' && raw.chatName !== '') return raw.chatName
+  return (typeof raw.chatId === 'string' ? names.get(raw.chatId) : undefined) ?? null
+}
+
+function chatMatches(raw: Obj, wanted: string, names: Map<string, string>): boolean {
+  if (norm(chatNameOf(raw, names)).includes(wanted)) return true
   if (norm(raw.chatId) === wanted) return true
   // The other address form of the same chat (phone JID vs @lid) is on the messages.
   const first = Array.isArray(raw.messages) ? (raw.messages[0] as Obj | null) : null
@@ -242,6 +269,7 @@ export async function readHistory(logFile: string, filter: HistoryFilter = {}): 
   const chat = norm(filter.chat).trim()
   const sender = norm(filter.sender).trim()
   const { since, until, before } = filter
+  const names = await contactNames(logFile)
 
   // A window over the matches: only the newest `limit` are kept while scanning.
   let kept: Kept[] = []
@@ -249,7 +277,8 @@ export async function readHistory(logFile: string, filter: HistoryFilter = {}): 
 
   const skippedLines = await scanLog(logFile, (raw, offset) => {
     if (before && offset > before.line) return false
-    if (chat && !chatMatches(raw, chat)) return
+    if (chat && !chatMatches(raw, chat, names)) return
+    const chatName = chatNameOf(raw, names)
     const rawMessages = Array.isArray(raw.messages) ? (raw.messages as unknown[]) : []
     let clean: Obj | null = null
     for (let i = 0; i < rawMessages.length; i++) {
@@ -265,7 +294,7 @@ export async function readHistory(logFile: string, filter: HistoryFilter = {}): 
       if (sender && !(norm(m.senderName).includes(sender) || norm(m.sender) === sender || norm(m.senderAlt) === sender)) continue
       if (terms.length > 0) {
         const hay = norm(
-          [m.text, (m.quotedMessage as Obj | undefined)?.text, (m.media as Obj | undefined)?.filename, m.senderName, raw.chatName]
+          [m.text, (m.quotedMessage as Obj | undefined)?.text, (m.media as Obj | undefined)?.filename, m.senderName, chatName]
             .filter((x) => typeof x === 'string')
             .join('\n'),
         )
@@ -277,6 +306,7 @@ export async function readHistory(logFile: string, filter: HistoryFilter = {}): 
       if (typeof ts === 'number' && Number.isFinite(ts)) msg.time = isoOrNull(ts)
       const meta: Obj = {}
       for (const f of META_FIELDS) if (f in clean) meta[f] = clean[f]
+      if (chatName !== null) meta.chatName = chatName
       kept.push({ pos: { line: offset, index: i }, meta, msg })
       if (kept.length > limit) {
         kept.shift()
@@ -366,11 +396,12 @@ export async function listChats(
   const limit = Math.min(Math.max(1, Math.floor(filter.limit ?? DEFAULT_CHAT_LIMIT)), MAX_CHAT_LIMIT)
   const wanted = norm(filter.query).trim()
   const { since, until } = filter
+  const names = await contactNames(logFile)
   const chats = new Map<string, { chatName: string | null; isGroup: boolean | null; count: number; first: number | null; last: number | null }>()
 
   const skippedLines = await scanLog(logFile, (raw) => {
     if (typeof raw.chatId !== 'string') return
-    if (wanted && !chatMatches(raw, wanted)) return
+    if (wanted && !chatMatches(raw, wanted, names)) return
     const messages = Array.isArray(raw.messages) ? (raw.messages as unknown[]) : []
     for (const m of messages) {
       const ts = (m as Obj | null)?.timestamp
@@ -386,7 +417,7 @@ export async function listChats(
       }
       c.count++
       // The log is in time order, so the latest line's name wins (groups get renamed).
-      if (typeof raw.chatName === 'string' && raw.chatName !== '') c.chatName = raw.chatName
+      c.chatName = chatNameOf(raw, names) ?? c.chatName
       if (typeof raw.isGroup === 'boolean') c.isGroup = raw.isGroup
       if (typeof ts === 'number' && Number.isFinite(ts)) {
         if (c.first === null || ts < c.first) c.first = ts
